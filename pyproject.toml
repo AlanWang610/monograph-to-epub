@@ -1,0 +1,43 @@
+[project]
+name = "m2e"
+version = "0.1.0"
+description = "Convert born-digital monograph PDFs into EPUB 3 reading copies for a Kobo."
+readme = "README.md"
+requires-python = ">=3.12"
+dependencies = [
+    "pymupdf>=1.26",
+    "pyyaml>=6.0",
+    "typer>=0.12",
+    "lxml>=5.0",
+    "pillow>=10.0",
+    "pypandoc-binary>=1.17",
+    "epubcheck>=5.4.0",
+]
+
+[project.scripts]
+m2e = "m2e.cli:app"
+
+[dependency-groups]
+dev = [
+    "pytest>=8.0",
+    "ruff>=0.6",
+]
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/m2e"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-q"
+
+[tool.ruff]
+line-length = 100
+target-version = "py312"
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B"]
+ignore = ["E501"]

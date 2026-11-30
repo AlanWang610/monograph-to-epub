@@ -1,0 +1,186 @@
+"""Ingest: one ordered block stream per book.
+
+Marker supplies block boundaries, block types and reading order. Each block
+is then filled with the PDF's own text lines that fall inside its polygon.
+Lines that no Marker block claims become blocks of their own, so no text is
+silently dropped.
+"""
+
+from __future__ import annotations
+
+import re
+from dataclasses import dataclass, field
+
+import pymupdf
+
+from m2e import model as M
+from m2e.pdftext import merge_visual_lines, page_lines
+
+_KIND = {
+    "Text": M.TEXT,
+    "TextInlineMath": M.TEXT,
+    "SectionHeader": M.HEADING,
+    "PageHeader": M.HEADER,
+    "PageFooter": M.FOOTER,
+    "Footnote": M.FOOTNOTE,
+    "Caption": M.CAPTION,
+    "Picture": M.FIGURE,
+    "Figure": M.FIGURE,
+    "Table": M.TABLE,
+    "ListItem": M.LIST,
+    "TableOfContents": M.TOC,
+}
+_GROUPS = {"FigureGroup", "PictureGroup", "TableGroup", "ListGroup"}
+_HTAG = re.compile(r"<h([1-6])\b")
+
+
+@dataclass
+class PageData:
+    index: int
+    width: float
+    height: float
+    lines: list[M.Line] = field(default_factory=list)  # every text line on the page
+    blocks: list[M.Block] = field(default_factory=list)
+    orphan_lines: int = 0
+
+
+@dataclass
+class Ingested:
+    pages: list[PageData]
+    orphan_lines: int = 0
+    marker_blocks: int = 0
+
+    def blocks(self):
+        for pg in self.pages:
+            yield from pg.blocks
+
+
+def _bbox_of(poly) -> M.BBox:
+    xs = [p[0] for p in poly]
+    ys = [p[1] for p in poly]
+    return (min(xs), min(ys), max(xs), max(ys))
+
+
+def _leaf_blocks(node: dict, page: int, out: list[M.Block]) -> None:
+    btype = node.get("block_type", "")
+    children = node.get("children") or []
+    if btype in _GROUPS and children:
+        for child in children:
+            _leaf_blocks(child, page, out)
+        return
+    html = node.get("html") or ""
+    level = 0
+    if btype == "SectionHeader":
+        m = _HTAG.search(html)
+        level = int(m.group(1)) if m else 1
+    out.append(
+        M.Block(
+            id=f"p{page}-{len(out)}",
+            kind=_KIND.get(btype, M.OTHER),
+            page=page,
+            bbox=_bbox_of(node["polygon"]),
+            marker_type=btype,
+            level=level,
+            continues="has-continuation" in html[:120],
+            html=html,
+        )
+    )
+
+
+def _overlap(a: M.BBox, b: M.BBox) -> float:
+    w = min(a[2], b[2]) - max(a[0], b[0])
+    h = min(a[3], b[3]) - max(a[1], b[1])
+    return w * h if w > 0 and h > 0 else 0.0
+
+
+def _assign(lines: list[M.Line], blocks: list[M.Block]) -> list[M.Line]:
+    """Put each line in the block that covers most of it. Return the orphans."""
+    orphans: list[M.Line] = []
+    for ln in lines:
+        area = max((ln.x1 - ln.x0) * (ln.y1 - ln.y0), 1e-6)
+        best, best_cov = None, 0.0
+        for b in blocks:
+            grown = (b.bbox[0] - 2, b.bbox[1] - 2, b.bbox[2] + 2, b.bbox[3] + 2)
+            cov = _overlap(ln.bbox, grown) / area
+            if cov > best_cov:
+                best, best_cov = b, cov
+        if best is not None and best_cov >= 0.5:
+            best.lines.append(ln)
+        else:
+            orphans.append(ln)
+    return orphans
+
+
+def _orphan_blocks(orphans: list[M.Line], page: int, start: int) -> list[M.Block]:
+    """Group unclaimed lines that sit together into blocks."""
+    out: list[M.Block] = []
+    for ln in sorted(orphans, key=lambda x: (x.y0, x.x0)):
+        if out:
+            prev = out[-1]
+            last = prev.lines[-1]
+            gap = ln.y0 - last.y1
+            if gap < 0.8 * max(last.y1 - last.y0, 1) and abs(ln.size - last.size) < 0.6:
+                prev.lines.append(ln)
+                prev.bbox = (
+                    min(prev.bbox[0], ln.x0),
+                    min(prev.bbox[1], ln.y0),
+                    max(prev.bbox[2], ln.x1),
+                    max(prev.bbox[3], ln.y1),
+                )
+                continue
+        out.append(
+            M.Block(
+                id=f"p{page}-o{start + len(out)}",
+                kind=M.TEXT,
+                page=page,
+                bbox=ln.bbox,
+                lines=[ln],
+                marker_type="Orphan",
+            )
+        )
+    return out
+
+
+def ingest(marker_json: dict, doc: pymupdf.Document) -> Ingested:
+    by_page: dict[int, dict] = {}
+    for node in marker_json.get("children", []):
+        try:
+            idx = int(node["id"].split("/")[2])
+        except (KeyError, IndexError, ValueError):
+            continue
+        by_page[idx] = node
+
+    result = Ingested(pages=[])
+    for pno in range(doc.page_count):
+        page = doc[pno]
+        pd = PageData(index=pno, width=page.rect.width, height=page.rect.height)
+        pd.lines = page_lines(page)
+        blocks: list[M.Block] = []
+        for child in (by_page.get(pno) or {}).get("children") or []:
+            _leaf_blocks(child, pno, blocks)
+        result.marker_blocks += len(blocks)
+
+        orphans = _assign(pd.lines, blocks)
+        pd.orphan_lines = len(orphans)
+        result.orphan_lines += len(orphans)
+        extra = _orphan_blocks(orphans, pno, len(blocks))
+
+        # Reading order: Marker's order, with orphan blocks slotted in by
+        # vertical position.
+        ordered = list(blocks)
+        for ob in extra:
+            pos = len(ordered)
+            for i, b in enumerate(ordered):
+                if ob.bbox[1] < b.bbox[1] - 1:
+                    pos = i
+                    break
+            ordered.insert(pos, ob)
+
+        for b in ordered:
+            b.lines = merge_visual_lines(b.lines)
+        # Text-bearing kinds with no text are layout noise.
+        pd.blocks = [
+            b for b in ordered if b.lines or b.kind in (M.FIGURE, M.TABLE)
+        ]
+        result.pages.append(pd)
+    return result

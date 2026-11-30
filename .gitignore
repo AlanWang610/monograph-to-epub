@@ -1,0 +1,27 @@
+# Source books and everything derived from them stay local.
+# This repository is public: no PDFs, no extracted text, no EPUBs.
+pdfs/
+work/
+tools/
+corpus/
+*.epub
+*.pdf
+
+# Python
+.venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.ruff_cache/
+dist/
+build/
+
+# Editors / OS
+.vscode/
+.idea/
+Thumbs.db
+.DS_Store
+
+# Local agent settings
+.claude/settings.local.json
