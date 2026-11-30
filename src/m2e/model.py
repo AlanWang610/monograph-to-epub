@@ -36,7 +36,11 @@ class Span:
 
     @property
     def italic(self) -> bool:
-        return bool(self.flags & F_ITALIC) or "Italic" in self.font or self.font.endswith(("-It", "Ital", "Obl"))
+        return (
+            bool(self.flags & F_ITALIC)
+            or "Italic" in self.font
+            or self.font.endswith(("-It", "Ital", "Obl"))
+        )
 
     @property
     def bold(self) -> bool:
@@ -53,6 +57,9 @@ class Line:
     page: int
     bbox: BBox
     spans: list[Span]
+    # True when the line was read from the raw glyphs because the PDF's
+    # tagging hid it; such a line carries no soft-hyphen hints.
+    loose: bool = False
 
     @property
     def text(self) -> str:
@@ -185,6 +192,9 @@ class Para:
     alt: str = ""
     size: float = 0.0
     x0: float = 0.0
+    y0: float = 0.0
+    inset: float = 0.0  # left offset from the page's text margin, in points
+    cls: str = ""  # extra CSS class
 
     @property
     def text(self) -> str:

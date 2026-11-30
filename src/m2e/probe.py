@@ -323,7 +323,8 @@ def format_profile(p: PdfProfile) -> str:
         f"scanned pages   {p.scanned_pages}",
         f"bookmarks       {len(p.bookmarks)}"
         + (f"  (levels {sorted({b.level for b in p.bookmarks})})" if p.bookmarks else ""),
-        f"page labels     {labelled}/{p.page_count}" + (f"  ({' … '.join(sample)})" if sample else ""),
+        f"page labels     {labelled}/{p.page_count}"
+        + (f"  ({' … '.join(sample)})" if sample else ""),
         f"body font       {p.body_font} {p.body_size:g} pt",
         f"note markers    {p.marker_encoding}  "
         f"(sup digits {p.superscript_digit_spans}, sup symbols {p.superscript_symbol_spans}, "

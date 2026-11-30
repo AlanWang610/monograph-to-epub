@@ -31,6 +31,7 @@ _KIND = {
     "TableOfContents": M.TOC,
 }
 _GROUPS = {"FigureGroup", "PictureGroup", "TableGroup", "ListGroup"}
+_RUNNING = {M.TEXT, M.LIST, M.FOOTNOTE}  # kinds Marker confuses for one another in running text
 _HTAG = re.compile(r"<h([1-6])\b")
 
 
@@ -42,6 +43,7 @@ class PageData:
     lines: list[M.Line] = field(default_factory=list)  # every text line on the page
     blocks: list[M.Block] = field(default_factory=list)
     orphan_lines: int = 0
+    multi_column: bool = False
 
 
 @dataclass
@@ -49,6 +51,8 @@ class Ingested:
     pages: list[PageData]
     orphan_lines: int = 0
     marker_blocks: int = 0
+    hidden_lines: int = 0  # lines the PDF's tagging hid from normal extraction
+    hidden_pages: list[int] = field(default_factory=list)
 
     def blocks(self):
         for pg in self.pages:
@@ -154,7 +158,10 @@ def ingest(marker_json: dict, doc: pymupdf.Document) -> Ingested:
     for pno in range(doc.page_count):
         page = doc[pno]
         pd = PageData(index=pno, width=page.rect.width, height=page.rect.height)
-        pd.lines = page_lines(page)
+        pd.lines, hidden = page_lines(page)
+        if hidden:
+            result.hidden_lines += hidden
+            result.hidden_pages.append(pno)
         blocks: list[M.Block] = []
         for child in (by_page.get(pno) or {}).get("children") or []:
             _leaf_blocks(child, pno, blocks)
@@ -178,9 +185,68 @@ def ingest(marker_json: dict, doc: pymupdf.Document) -> Ingested:
 
         for b in ordered:
             b.lines = merge_visual_lines(b.lines)
+            if b.lines:
+                # the block is where its text is; Marker's polygon can be loose
+                b.bbox = (
+                    min(ln.x0 for ln in b.lines),
+                    min(ln.y0 for ln in b.lines),
+                    max(ln.x1 for ln in b.lines),
+                    max(ln.y1 for ln in b.lines),
+                )
         # Text-bearing kinds with no text are layout noise.
-        pd.blocks = [
-            b for b in ordered if b.lines or b.kind in (M.FIGURE, M.TABLE)
-        ]
+        ordered = [b for b in ordered if b.lines or b.kind in (M.FIGURE, M.TABLE)]
+        pd.multi_column = _has_columns(ordered)
+        pd.blocks = ordered if pd.multi_column else _reading_order(ordered)
         result.pages.append(pd)
     return result
+
+
+def _has_columns(blocks: list[M.Block]) -> bool:
+    """Two tall text blocks side by side: a multi-column page."""
+    texty = [b for b in blocks if b.lines]
+    for i, a in enumerate(texty):
+        for b in texty[i + 1 :]:
+            v_overlap = min(a.bbox[3], b.bbox[3]) - max(a.bbox[1], b.bbox[1])
+            h_overlap = min(a.bbox[2], b.bbox[2]) - max(a.bbox[0], b.bbox[0])
+            shorter = min(a.bbox[3] - a.bbox[1], b.bbox[3] - b.bbox[1])
+            if h_overlap <= 0 and shorter > 30 and v_overlap > 0.5 * shorter:
+                return True
+    return False
+
+
+def _reading_order(blocks: list[M.Block]) -> list[M.Block]:
+    """Top-to-bottom order for a single-column page.
+
+    Marker's order is right most of the time but swaps neighbours now and
+    then, which scrambles a numbered list of notes. On a page set in one
+    column the vertical position is the reading order. A page with blocks
+    side by side (a two-column index) keeps Marker's order.
+    """
+    if len([b for b in blocks if b.lines]) < 2:
+        return blocks
+    ordered = sorted(blocks, key=lambda b: (b.bbox[1], b.bbox[0]))
+
+    # Marker sometimes emits a block nested inside another, so that their
+    # lines interleave. Fold such a block into the one that contains it.
+    out: list[M.Block] = []
+    for b in ordered:
+        host = out[-1] if out else None
+        if (
+            host is not None
+            and b.lines
+            and host.lines
+            and (b.kind == host.kind or {b.kind, host.kind} <= _RUNNING)
+            and b.bbox[1] < host.bbox[3] - 0.6 * max(b.lines[0].y1 - b.lines[0].y0, 4.0)
+            and min(b.bbox[2], host.bbox[2]) - max(b.bbox[0], host.bbox[0]) > 0
+        ):
+            host.lines = sorted(host.lines + b.lines, key=lambda ln: (ln.y0, ln.x0))
+            host.bbox = (
+                min(host.bbox[0], b.bbox[0]),
+                min(host.bbox[1], b.bbox[1]),
+                max(host.bbox[2], b.bbox[2]),
+                max(host.bbox[3], b.bbox[3]),
+            )
+            host.continues = host.continues or b.continues
+            continue
+        out.append(b)
+    return out

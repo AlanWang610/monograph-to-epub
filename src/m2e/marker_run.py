@@ -127,14 +127,18 @@ def run_marker(
     )
     log(f"marker {MARKER_VERSION} --mode {mode}: {pdf.name}")
     started = time.time()
-    proc = subprocess.run(cmd, env=env, capture_output=True, text=True, encoding="utf-8", errors="replace")
+    proc = subprocess.run(
+        cmd, env=env, capture_output=True, text=True, encoding="utf-8", errors="replace"
+    )
     elapsed = time.time() - started
     (cdir / "marker.log").write_text(
         (proc.stdout or "") + "\n--- stderr ---\n" + (proc.stderr or ""), encoding="utf-8"
     )
     if proc.returncode != 0 or not json_path.exists():
         tail = "\n".join((proc.stderr or proc.stdout or "").splitlines()[-15:])
-        raise MarkerError(f"Marker failed (exit {proc.returncode}). See {cdir / 'marker.log'}\n{tail}")
+        raise MarkerError(
+            f"Marker failed (exit {proc.returncode}). See {cdir / 'marker.log'}\n{tail}"
+        )
 
     key_record = dict(key, seconds=round(elapsed, 1), source_name=pdf.name)
     key_path.write_text(json.dumps(key_record, indent=2, ensure_ascii=False), encoding="utf-8")
