@@ -144,6 +144,8 @@ def convert(pdf: Path, opts: Options, log=print) -> Result:
         )
 
     notes = NotesResult()
+    if cfg.notes == "footnote":
+        raise ValueError("footnote-style notes are not implemented yet (scope.md, Phase 2)")
     if cfg.notes != "none":
         notes = run_endnotes(st.sections, ing, st, joiner)
     ignore = set(cfg.ignore_superscripts)
@@ -285,6 +287,18 @@ def _validate(
     marker_items += [f"superscript with no note: {m}" for m in notes.unlinked_markers]
     marker_items += [f"notes group matched to no chapter: {u[:80]}" for u in notes.unmatched_groups]
     marker_items += [f"superscript numbers but no notes: {s}" for s in notes.sections_without_notes]
+    if notes.style == "none" and cfg.notes != "none":
+        # No notes section was found. If Marker saw footnote blocks on many
+        # pages this is a footnote-style book, which is not converted yet;
+        # passing it would leave the footnotes scattered through the text.
+        foot_pages = sum(
+            1 for pg in ing.pages if any(b.marker_type == "Footnote" for b in pg.blocks)
+        )
+        if foot_pages >= max(5, 0.1 * len(ing.pages)):
+            marker_items.append(
+                f"footnote blocks on {foot_pages} pages and no notes section: "
+                "a footnote-style book, not supported yet"
+            )
     report.add(
         "Marker set equals note set in each chapter",
         HARD,

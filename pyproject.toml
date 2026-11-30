@@ -8,7 +8,6 @@ dependencies = [
     "pymupdf>=1.26",
     "pyyaml>=6.0",
     "typer>=0.12",
-    "lxml>=5.0",
     "pillow>=10.0",
     "pypandoc-binary>=1.17",
     "epubcheck>=5.4.0",
@@ -32,7 +31,11 @@ packages = ["src/m2e"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
-addopts = "-q"
+addopts = "-q -m 'not corpus'"
+markers = [
+    "corpus: converts the real books in a local pdfs/ folder (run with -m corpus)",
+]
+filterwarnings = ["ignore::FutureWarning"]
 
 [tool.ruff]
 line-length = 100

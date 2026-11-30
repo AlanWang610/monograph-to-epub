@@ -51,7 +51,7 @@ _RE_BACKISH = re.compile(
     r"chronology|abbreviations|list of)",
     re.I,
 )
-_PAGE_TOKEN = re.compile(r"(?<![\w.])(\d{1,3}|[ivxlc]{1,7})(?=\s*(?:$| |\s{3,}))")
+_PAGE_TOKEN = re.compile(r"(?<![\w.])(\d{1,3}|[ivxlc]{1,7})(?=\s*(?:$|\u2003|\s{3,}))")
 
 
 def norm(text: str) -> str:
@@ -61,7 +61,7 @@ def norm(text: str) -> str:
 
 
 def clean_title(text: str) -> str:
-    t = text.replace("­", "")
+    t = text.replace("\u00ad", "")
     t = re.sub(r"\s+", " ", t).strip()
     # letterspaced display type: "C h a p t e r 1"
     toks = t.split(" ")
@@ -295,7 +295,7 @@ def _starts_from_contents(ing: Ingested, fur: Furniture, profile: PdfProfile, wa
     for cp in cpages:
         for b in ing.pages[cp].blocks:
             for ln in b.lines:
-                text = ln.text.replace("­", "").strip()
+                text = ln.text.replace("\u00ad", "").strip()
                 for m in _PAGE_TOKEN.finditer(text):
                     tok = m.group(1)
                     if tok.isdigit():

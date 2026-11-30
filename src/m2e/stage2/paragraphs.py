@@ -21,13 +21,13 @@ from m2e.stage2.furniture import Furniture
 from m2e.stage2.ingest import Ingested
 from m2e.stage2.structure import Structure, family
 
-SOFT = "­"
-_HYPHENS = "-‐"
+SOFT = "\u00ad"
+_HYPHENS = "-\u2010"
 _DASHES = "–—"
 _TERMINAL = re.compile(r"[.!?…][”’\"')\]]*$")
 _WORD = re.compile(r"[A-Za-zÀ-ɏ]+")
 _COMPOUND = re.compile(r"[A-Za-zÀ-ɏ]+(?:-[A-Za-zÀ-ɏ]+)+")
-_SPACES = re.compile(r"[ \t -   　]+")
+_SPACES = re.compile(r"[ \t\u2000-\u200a\u202f\u205f\u3000]+")
 _LEAD_WORD = re.compile(r"^[^A-Za-zÀ-ɏ]*([A-Za-zÀ-ɏ]+)")
 _TAIL_WORD = re.compile(r"([A-Za-zÀ-ɏ]+)$")
 _DIGITS = re.compile(r"\d{1,3}")
@@ -87,7 +87,7 @@ class Joiner:
             return core
         if last in _HYPHENS:
             core = body[:-1]
-            if not core or core[-1] in " -‐":
+            if not core or core[-1] in " -\u2010":
                 return body + " "  # a spaced hyphen stands in for a dash
             if encoding == "soft-is-break":
                 self.stats["hyphen-kept"] += 1
@@ -185,7 +185,7 @@ def tidy(runs: list[M.Run]) -> list[M.Run]:
     for r in runs:
         if r.kind == M.R_TEXT:
             t = r.text.replace(SOFT, "")
-            t = _SPACES.sub(" ", t).replace("  ", " ").replace("  ", " ")
+            t = _SPACES.sub(" ", t).replace(" \u00a0", "\u00a0").replace("\u00a0 ", "\u00a0")
             if not t:
                 continue
             r.text = t
@@ -454,10 +454,20 @@ def assemble_section(
                 is_heading = True
                 stats.promoted_headings += 1
 
+            if is_heading and sec.title == "Title Page":
+                is_heading = False  # display type on a title page is not a heading
+
             if is_heading:
                 runs = tidy(lines_to_runs(b.lines, joiner))
                 for r in runs:
                     r.bold = False
+                    if r.smallcaps and r.kind == M.R_TEXT:
+                        # Small capitals are capital letterforms that the text
+                        # layer reports as lower case. A heading also appears
+                        # in the table of contents, where no stylesheet can
+                        # restore them, so it is written in capitals.
+                        r.text = r.text.upper()
+                        r.smallcaps = False
                 para = M.Para(
                     M.P_HEADING,
                     runs,
@@ -490,8 +500,21 @@ def assemble_section(
                     inset=x0 - left,
                 )
                 first_x = lines[0].x0
+                half_em = 0.5 * max(size, 6)
                 rest_left = min((ln.x0 for ln in lines[1:]), default=left)
-                para.indent = first_x - min(rest_left, left + 0.01) > 0.5 * max(size, 6)
+                para.indent = first_x - min(rest_left, left + 0.01) > half_em
+                if len(lines) > 1:
+                    para.cont_inset = rest_left - left
+                # Does the first line start flush, as a continuation would?
+                # Judged against the paragraph's own later lines, or for a
+                # single line against where the previous page's text ran.
+                if len(lines) > 1:
+                    flush = first_x - rest_left <= half_em
+                    here_inset = rest_left - left
+                else:
+                    prev_inset = (last_text.cont_inset or 0.0) if last_text is not None else 0.0
+                    flush = abs((first_x - left) - prev_inset) <= half_em
+                    here_inset = first_x - left
 
                 # does this paragraph continue the one that closed the last page?
                 joined = False
@@ -503,7 +526,13 @@ def assemble_section(
                     and last_block is not None
                     and not line_per_para
                     and abs(size - last_text.size) < 0.35
-                    and abs(first_x - min(rest_left, left)) <= 0.5 * max(size, 6)
+                    and flush
+                    # a quotation continues only into text set at the same
+                    # inset, and running text never continues into one
+                    and (
+                        last_text.cont_inset is None
+                        or abs(here_inset - last_text.cont_inset) <= half_em
+                    )
                     and (last_block.continues or not _TERMINAL.search(last_text.text.rstrip()))
                 ):
                     nxt = lines_to_runs(lines, joiner)
@@ -525,17 +554,43 @@ def assemble_section(
                             runs[-1].text = after
                     else:
                         glue = " "
-                    # the page break sits where the page actually turned
+                    if nxt and nxt[0].kind == M.R_TEXT and not nxt[0].cand:
+                        nxt[0].text = nxt[0].text.lstrip()
+                    # The page break sits where the page turned. If it turned
+                    # inside a hyphenated word, the marker goes after that
+                    # word rather than in the middle of it.
+                    mid_word = (
+                        not glue
+                        and runs
+                        and runs[-1].kind == M.R_TEXT
+                        and runs[-1].text[-1:].isalpha()
+                        and nxt
+                        and nxt[0].kind == M.R_TEXT
+                        and not nxt[0].cand
+                        and nxt[0].text[:1].isalpha()
+                    )
+                    if mid_word:
+                        head = re.match(r"[^\s—–]+", nxt[0].text).group(0)
+                        first = nxt[0]
+                        runs.append(
+                            M.Run(
+                                head,
+                                italic=first.italic,
+                                bold=first.bold,
+                                smallcaps=first.smallcaps,
+                            )
+                        )
+                        first.text = first.text[len(head) :]
                     for lab in pending_breaks:
                         runs.append(M.Run(kind=M.R_PAGEBREAK, ref=lab))
                         stats.page_breaks += 1
                     pending_breaks = []
                     if glue:
                         runs.append(M.Run(glue))
-                    if nxt and nxt[0].kind == M.R_TEXT and not nxt[0].cand:
-                        nxt[0].text = nxt[0].text.lstrip()
                     runs.extend(nxt)
                     last_text.block_ids.append(b.id)
+                    if last_text.cont_inset is None:
+                        last_text.cont_inset = here_inset
                     stats.page_joins += 1
                     joined = True
                 if kind != M.P_CAPTION:
@@ -550,7 +605,8 @@ def assemble_section(
                     all_inset = para.inset >= 0.75 * em
                     smaller = size <= sec_size - 0.4
                     right_inset = right - max(ln.x1 for ln in lines) >= 0.6 * em
-                    if all_inset and (smaller or (right_inset and len(lines) >= 2)):
+                    deep = para.inset >= 1.8 * em  # well past a first-line indent
+                    if all_inset and (smaller or deep or (right_inset and len(lines) >= 2)):
                         para.kind = M.P_QUOTE
                         stats.quotes += 1
                 if line_per_para:
@@ -591,7 +647,7 @@ def assemble_section(
         if tail_blocks and not line_per_para:
             tb = tail_blocks[-1]
             for p in reversed(out):
-                if p.kind == M.P_PARA and tb.id in p.block_ids:
+                if p.kind in (M.P_PARA, M.P_QUOTE) and tb.id in p.block_ids:
                     last_text, last_block = p, tb
                     break
                 if p.kind in (M.P_FIGURE, M.P_CAPTION):

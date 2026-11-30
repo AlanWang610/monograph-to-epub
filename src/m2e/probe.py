@@ -18,7 +18,7 @@ from pathlib import Path
 
 import pymupdf
 
-SOFT_HYPHEN = "­"
+SOFT_HYPHEN = "\u00ad"
 
 # Superior figures in some older publisher fonts sit on MacRoman symbol slots
 # and decode as these math symbols. Observed sequence, in note order.
@@ -265,7 +265,7 @@ def probe(path: str | Path) -> PdfProfile:
                         prof.eol_soft_hyphen += 1
                     elif stripped.endswith("-"):
                         prof.eol_hard_hyphen += 1
-                    prof.hyphen_plus_soft += len(re.findall(f"[-‐–—]{SOFT_HYPHEN}", text))
+                    prof.hyphen_plus_soft += len(re.findall(f"[-\u2010–—]{SOFT_HYPHEN}", text))
                     prof.inline_digit_markers += len(_INLINE_MARKER.findall(text))
                     prof.spacing_breves += text.count("˘")
                     prof.doubled_single_quotes += text.count("‘‘") + text.count("’’")

@@ -16,13 +16,14 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 import pymupdf
-from PIL import Image
+from PIL import Image, ImageChops
 
 from m2e import model as M
 from m2e.probe import PdfProfile
 from m2e.stage2.ingest import Ingested
 
 MAX_PIXELS = 3_800_000  # Kobo's documented cap per image
+MAX_SIDE = 2000  # no e-reader screen is larger; keeps a figure-heavy book small
 MAX_SCALE = 5.0
 MIN_SCALE = 1.5
 COVER_MAX_SIDE = 1000
@@ -92,16 +93,19 @@ def _save(pix: pymupdf.Pixmap, path_stem: Path) -> tuple[str, int]:
 
 def _is_grey(img: Image.Image) -> bool:
     r, g, b = img.split()
-    diff = max(
-        max(abs(x - y) for x, y in zip(r.getdata(), g.getdata(), strict=False)),
-        max(abs(x - y) for x, y in zip(g.getdata(), b.getdata(), strict=False)),
+    spread = max(
+        ImageChops.difference(r, g).getextrema()[1],
+        ImageChops.difference(g, b).getextrema()[1],
     )
-    return diff <= 12
+    return spread <= 12
 
 
 def _render(page: pymupdf.Page, box: M.BBox, native_scale: float) -> pymupdf.Pixmap:
     rect = pymupdf.Rect(box) & page.rect
     scale = max(MIN_SCALE, min(MAX_SCALE, native_scale))
+    longest = max(rect.width, rect.height) * scale
+    if longest > MAX_SIDE:
+        scale *= MAX_SIDE / longest
     pixels = rect.width * rect.height * scale * scale
     if pixels > MAX_PIXELS:
         scale *= (MAX_PIXELS / pixels) ** 0.5

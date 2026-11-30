@@ -1,0 +1,211 @@
+"""Unit tests for the pieces whose rules are easy to get subtly wrong."""
+
+from __future__ import annotations
+
+import pymupdf
+import pytest
+
+from m2e import model as M
+from m2e.bookmeta import _from_filename, slugify
+from m2e.probe import OutOfScopeError, probe
+from m2e.stage2.furniture import folio_of, int_to_roman, roman_to_int
+from m2e.stage2.ingest import Ingested, PageData
+from m2e.stage2.notes import _best_chain, _Cand
+from m2e.stage2.paragraphs import Joiner
+from m2e.stage2.structure import chapter_number, classify, clean_title, family
+from m2e.stage2.textfix import apply_textfix
+
+
+def _ingested(lines: list[tuple[str, str, float, int]]) -> Ingested:
+    """One page whose lines are (text, font, size, flags)."""
+    page = PageData(index=0, width=400, height=600)
+    block = M.Block(id="p0-0", kind=M.TEXT, page=0, bbox=(0, 0, 400, 600))
+    for i, (text, font, size, flags) in enumerate(lines):
+        y = 20.0 + 12 * i
+        span = M.Span(text, font, size, flags, (50, y, 350, y + 10), y + 8)
+        line = M.Line(page=0, bbox=(50, y, 350, y + 10), spans=[span])
+        page.lines.append(line)
+        block.lines.append(line)
+    page.blocks.append(block)
+    return Ingested(pages=[page])
+
+
+# ---- textfix -------------------------------------------------------------------
+
+
+def test_symbol_figures_become_digits_only_in_affected_fonts():
+    ing = _ingested(
+        [("∞", "Old", 6.2, 1), ("≤", "Old", 6.2, 1), ("∞≠", "Old", 6.2, 1)] * 3
+        + [("a set of size ∞ in 1999", "Body", 10.0, 0)]
+    )
+    counts = apply_textfix(ing)
+    texts = [ln.text for ln in ing.pages[0].lines]
+    assert texts[:3] == ["1", "2", "10"]
+    # a font that prints real digits keeps its infinity sign
+    assert texts[-1] == "a set of size ∞ in 1999"
+    assert counts["symbol-digits"] == 12
+
+
+def test_ligatures_and_doubled_quotes():
+    ing = _ingested([("‘‘ofﬁce’’ and ﬂow", "Body", 10.0, 0)] * 12)
+    apply_textfix(ing)
+    assert ing.pages[0].lines[0].text == "“office” and flow"
+
+
+def test_spacing_accent_joins_its_letter_whichever_side_it_sits():
+    after = _ingested([("Hamgyo˘ng and Cho˘ng", "Body", 10.0, 0)])
+    apply_textfix(after)
+    assert after.pages[0].lines[0].text == "Hamgyŏng and Chŏng"
+    before = _ingested([("Chos˘on and ˘omma", "Body", 10.0, 0)])
+    apply_textfix(before)
+    assert before.pages[0].lines[0].text == "Chosŏn and ŏmma"
+
+
+def test_cjk_and_vietnamese_pass_through_untouched():
+    text = "the term 女性 (婦女), かな, 한글, Nguyễn Thị"
+    ing = _ingested([(text, "Body", 10.0, 0)])
+    apply_textfix(ing)
+    assert ing.pages[0].lines[0].text == text
+
+
+# ---- hyphen joining ---------------------------------------------------------------
+
+
+def _joiner(encoding: str, vocabulary: str) -> Joiner:
+    return Joiner(encoding, _ingested([(vocabulary, "Body", 10.0, 0)]))
+
+
+def test_soft_hyphen_marks_the_break():
+    j = _joiner("soft-is-break", "communist")
+    assert j.join("commu\u00ad", "nist women") == "commu"
+    # a plain hyphen at a line end is a real one in this encoding
+    assert j.join("working-", "class women") == "working-"
+
+
+def test_soft_hyphen_marks_the_real_hyphen():
+    j = _joiner("soft-marks-real", "Japanese")
+    assert j.join("Japa-", "nese students") == "Japa"
+    assert j.join("four-\u00ad", "day event") == "four-"
+
+
+def test_plain_hyphen_is_judged_from_the_books_own_words():
+    j = _joiner("plain", "parents arrived; a well-known case; the fact and the finding were known")
+    assert j.join("par-", "ents spoke") == "par"  # the joined word occurs in the book
+    assert j.join("well-", "known case") == "well-"  # the compound occurs in the book
+    assert j.join("Korean-", "American families") == "Korean-"  # a proper compound
+    assert j.join("pages 12-", "14") == "pages 12-"  # a range, not a word
+
+
+def test_dashes_and_ordinary_lines():
+    j = _joiner("plain", "")
+    assert j.join("the end—", "and then") == "the end—"
+    assert j.join("1945–", "1960") == "1945–"
+    assert j.join("a line", "continues") == "a line "
+
+
+# ---- notes ------------------------------------------------------------------------
+
+
+def test_marker_chain_ignores_stray_numbers():
+    # an exponent "2" before note 1, and a year fragment "3" out of order
+    values = [2, 1, 2, 3, 3, 4, 2, 5]
+    cands = [_Cand(para=i, run=0, value=v, strength=3) for i, v in enumerate(values)]
+    chain = _best_chain(cands, max_n=5)
+    assert [c.value for c in chain] == [1, 2, 3, 4, 5]
+    assert chain[0].para == 1
+
+
+def test_marker_chain_prefers_superscripts_over_bare_digits():
+    cands = [_Cand(0, 0, 1, 1), _Cand(1, 0, 1, 3), _Cand(2, 0, 2, 3)]
+    chain = _best_chain(cands, max_n=2)
+    assert [(c.para, c.value) for c in chain] == [(1, 1), (2, 2)]
+
+
+# ---- structure and furniture ------------------------------------------------------
+
+
+def test_roman_numerals_round_trip():
+    for n in (1, 4, 9, 14, 19, 40, 90, 399):
+        assert roman_to_int(int_to_roman(n)) == n
+    assert roman_to_int("iiii") is None
+    assert roman_to_int("mix") == 1009
+
+
+@pytest.mark.parametrize(
+    ("line", "expected"),
+    [
+        ("50   Chapter 1", ("arabic", 50)),
+        ("Notes to Chapter 1   261", ("arabic", 261)),
+        ("xiv", ("roman", 14)),
+        ("Introduction", None),
+    ],
+)
+def test_folio_of(line, expected):
+    assert folio_of(line) == expected
+
+
+def test_titles_and_roles():
+    assert clean_title("C h a p t e r 1") == "Chapter 1"
+    assert chapter_number("Chapter Two: Kinship") == "2"
+    assert chapter_number("3. Not Ethnic Literature") == "3"
+    assert chapter_number("Introduction") == ""
+    assert classify("Notes") == M.NOTES
+    assert classify("Notes on Transliteration") == ""
+    assert classify("Works Cited") == M.BIBLIO
+    assert classify("Part II") == M.PART
+    assert classify("Conclusion: World-Making") == M.CHAPTER
+
+
+def test_font_family_ignores_style_and_foundry_suffix():
+    assert family("MinionPro-It") == family("Minion-Regular")
+    assert family("ABCDEF+SabonNextLTPro-Italic") == family("SabonLTStd-Roman")
+    assert family("FranklinGothicLTPro-Dm") != family("Minion-Regular")
+
+
+def test_metadata_from_file_names():
+    a = _from_filename(
+        "Jane Q. Doe - Some Title_ A Subtitle (2010, Example University Press) - source.pdf"
+    )
+    assert a["author"] == "Jane Q. Doe"
+    assert a["title"] == "Some Title: A Subtitle"
+    assert (a["date"], a["publisher"]) == ("2010", "Example University Press")
+    b = _from_filename(
+        "Some Title _ A Subtitle -- Doe, Jane -- 2013 apr 15 -- Example Press -- isbn13 9780000000002 -- abc -- src.pdf"
+    )
+    assert b["author"] == "Jane Doe"
+    assert b["isbn"] == "9780000000002"
+    assert slugify("Doe Some Title") == "doe-some-title"
+
+
+# ---- scope guards -----------------------------------------------------------------
+
+
+def test_scanned_pdf_is_rejected(tmp_path):
+    """Page images under an invisible OCR layer are out of scope."""
+    doc = pymupdf.open()
+    pix = pymupdf.Pixmap(pymupdf.csGRAY, pymupdf.IRect(0, 0, 60, 90))
+    pix.clear_with(200)
+    for _ in range(4):
+        page = doc.new_page(width=400, height=600)
+        page.insert_image(page.rect, pixmap=pix)
+        for i in range(12):
+            page.insert_text(
+                (40, 60 + 14 * i),
+                "recognised words of the scanned page",
+                fontsize=10,
+                render_mode=3,
+            )
+    path = tmp_path / "scan.pdf"
+    doc.save(path)
+    profile = probe(path)
+    assert profile.is_scanned
+    with pytest.raises(OutOfScopeError):
+        profile.check_in_scope()
+
+
+def test_born_digital_pdf_is_in_scope(endnote_pdf):
+    pdf, _ = endnote_pdf
+    profile = probe(pdf)
+    assert not profile.is_scanned
+    assert len(profile.bookmarks) == 3
+    profile.check_in_scope()

@@ -37,7 +37,8 @@ _LIGATURES = {
 }
 _LIG_RE = re.compile("[ﬀ-ﬆ]")
 _SYMBOL_RE = re.compile(f"[{''.join(SYMBOL_DIGITS)}]")
-_CONTROL_RE = re.compile("[\u0000-\u0008\u000b\u000c\u000e-\u001f​‌‍⁠﻿]")
+_ORNAMENT_FONT = re.compile(r"wingdings|webdings|dingbats|ornament|fleuron", re.I)
+_CONTROL_RE = re.compile("[\u0000-\u0008\u000b\u000c\u000e-\u001f\u200b\u200c\u200d\u2060\ufeff]")
 
 # spacing diacritic -> combining mark
 _SPACING = {
@@ -133,6 +134,11 @@ def apply_textfix(ing: Ingested) -> dict[str, int]:
 
     for s in spans:
         t = s.text
+        if _ORNAMENT_FONT.search(s.font) and t.strip():
+            # printer's ornaments decode as arbitrary letters
+            counts["ornaments"] += 1
+            s.text = " " if t != t.strip() else ""
+            continue
         if (s.font, round(s.size, 1)) in affected and _SYMBOL_RE.search(t):
             counts["symbol-digits"] += len(_SYMBOL_RE.findall(t))
             t = _SYMBOL_RE.sub(lambda m: SYMBOL_DIGITS[m.group(0)], t)

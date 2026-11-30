@@ -1,0 +1,48 @@
+# Per-book override file. Copy to books/<slug>.yaml and edit.
+#
+# The file is matched to a PDF by SHA-256, so it keeps working when the PDF is
+# renamed. `m2e probe book.pdf` prints the hash. Every key except sha256 is
+# optional; leave out what the pipeline already gets right.
+#
+# Files in this folder other than this example are gitignored.
+
+sha256: 0123456789abcdef          # first 8 or more characters of the PDF's SHA-256
+
+# Bibliographic metadata. Without these the pipeline uses the PDF's own
+# metadata, then its copyright page, then the file name.
+slug: author-short-title          # names the output folder under work/out/
+title: Short Title
+subtitle: The Rest of the Title
+authors: [First Author, Second Author]
+publisher: Example University Press
+date: "2020"
+isbn: "9780000000002"
+language: en
+
+# Stage 1. `fast` adds CPU OCR for a book whose text layer is garbled.
+marker_mode: no_ocr
+
+# Notes. `auto` detects the style; `none` leaves superscripts unlinked.
+notes: auto
+
+# Printed page number = PDF page number - offset, when the folios are misread.
+# page_label_offset: 18
+
+# Replace the detected structure entirely. `page` is the PDF page number
+# (first page = 1). Roles: front, part, chapter, back, notes, bibliography,
+# index, contents, cover.
+# sections:
+#   - {page: 9,   title: "Acknowledgments", role: front}
+#   - {page: 19,  title: "Introduction", role: chapter}
+#   - {page: 59,  title: "1. A Chapter Title", role: chapter}
+#   - {page: 283, title: "Notes", role: notes}
+
+# Force the type of one block. Block ids are listed in the JSON report.
+# Types: text, heading, caption, footnote, table, figure.
+# block_types:
+#   p41-3: caption
+
+# Superscript numbers that are not note markers (an exponent, an ordinal).
+# Copy the line from the report's "superscript with no note" list.
+# ignore_superscripts:
+#   - "2. A Chapter Title: 2"

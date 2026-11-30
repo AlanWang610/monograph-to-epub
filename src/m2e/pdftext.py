@@ -26,7 +26,7 @@ from m2e.model import BBox, Line, Span
 
 _FLAGS = pymupdf.TEXTFLAGS_DICT & ~pymupdf.TEXT_PRESERVE_IMAGES
 _IGNORE_ACTUALTEXT = getattr(pymupdf, "TEXT_IGNORE_ACTUALTEXT", 0)
-_HYPHENISH = str.maketrans("", "", "-­‐‑ \t ")
+_HYPHENISH = str.maketrans("", "", "-\u00ad\u2010\u2011 \t\u00a0")
 
 
 def _ink_bbox(spans: list[Span], fallback: BBox) -> BBox:

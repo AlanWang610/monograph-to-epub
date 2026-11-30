@@ -194,6 +194,8 @@ class Para:
     x0: float = 0.0
     y0: float = 0.0
     inset: float = 0.0  # left offset from the page's text margin, in points
+    # inset of the lines after the first; None while only one line is known
+    cont_inset: float | None = None
     cls: str = ""  # extra CSS class
 
     @property

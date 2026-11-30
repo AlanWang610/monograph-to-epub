@@ -4,6 +4,9 @@ pdfs/
 work/
 tools/
 corpus/
+# Per-book override files name the books and identify the exact PDF by hash.
+books/*
+!books/example.yaml
 *.epub
 *.pdf
 
