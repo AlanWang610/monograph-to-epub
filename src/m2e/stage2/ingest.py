@@ -185,7 +185,7 @@ def ingest(marker_json: dict, doc: pymupdf.Document) -> Ingested:
 
         for b in ordered:
             b.lines = merge_visual_lines(b.lines)
-            if b.lines:
+            if b.lines and b.kind not in (M.FIGURE, M.TABLE):
                 # the block is where its text is; Marker's polygon can be loose
                 b.bbox = (
                     min(ln.x0 for ln in b.lines),
