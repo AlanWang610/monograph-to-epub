@@ -249,7 +249,8 @@ class Section:
     notes: list[Note] = field(default_factory=list)
     slug: str = ""
     start_y: float = 0.0  # where on the start page this section begins
-    title_from: str = ""  # bookmarks | contents | heading | override
+    title_from: str = ""  # bookmarks | contents | parts | override
+    byline: str = ""  # chapter author, in an edited volume
 
 
 @dataclass

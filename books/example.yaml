@@ -8,6 +8,19 @@
 
 sha256: 0123456789abcdef          # first 8 or more characters of the PDF's SHA-256
 
+# A book that arrives as a folder of PDF parts is matched by the folder's
+# name instead, or by the hash of any one of its parts.
+# folder: my-book-in-parts
+
+# A book in parts: the order of the part files, when the printed page
+# numbers do not settle it. `m2e probe <folder>` prints the order found.
+# order: [front.pdf, intro.pdf, chapter-1.pdf]
+
+# A book in parts: pages to leave out, by part file (first page = 1). Cover
+# sheets and pages repeated between parts are dropped without this.
+# drop_pages:
+#   chapter-1.pdf: [1]
+
 # Bibliographic metadata. Without these the pipeline uses the PDF's own
 # metadata, then its copyright page, then the file name.
 slug: author-short-title          # names the output folder under work/out/

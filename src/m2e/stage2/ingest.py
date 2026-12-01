@@ -53,24 +53,49 @@ class Ingested:
     marker_blocks: int = 0
     hidden_lines: int = 0  # lines the PDF's tagging hid from normal extraction
     hidden_pages: list[int] = field(default_factory=list)
+    shifted_pages: int = 0  # pages where Marker's coordinates had to be realigned
 
     def blocks(self):
         for pg in self.pages:
             yield from pg.blocks
 
 
-def _bbox_of(poly) -> M.BBox:
-    xs = [p[0] for p in poly]
-    ys = [p[1] for p in poly]
+def _bbox_of(poly, shift: tuple[float, float] = (0.0, 0.0)) -> M.BBox:
+    xs = [p[0] - shift[0] for p in poly]
+    ys = [p[1] - shift[1] for p in poly]
     return (min(xs), min(ys), max(xs), max(ys))
 
 
-def _leaf_blocks(node: dict, page: int, out: list[M.Block]) -> None:
+def marker_shift(page: pymupdf.Page, node: dict) -> tuple[float, float]:
+    """Offset of Marker's page coordinates from PyMuPDF's.
+
+    The two agree unless the PDF's crop box reaches outside its media box.
+    Marker then measures from the corner of the crop box, PyMuPDF from the
+    corner of the part of it that lies on the media.
+    """
+    poly = node.get("polygon")
+    if not poly:
+        return 0.0, 0.0
+    wm = max(p[0] for p in poly) - min(p[0] for p in poly)
+    hm = max(p[1] for p in poly) - min(p[1] for p in poly)
+    if abs(wm - page.rect.width) < 1 and abs(hm - page.rect.height) < 1:
+        return 0.0, 0.0
+    mb, cb = page.mediabox, page.cropbox
+    # PyMuPDF reports the crop box with y measured down from the media box
+    crop = (cb.x0, mb.y1 - cb.y1, cb.x1, mb.y1 - cb.y0)
+    if abs((crop[2] - crop[0]) - wm) >= 1 or abs((crop[3] - crop[1]) - hm) >= 1:
+        return 0.0, 0.0
+    return max(crop[0], mb.x0) - crop[0], crop[3] - min(crop[3], mb.y1)
+
+
+def _leaf_blocks(
+    node: dict, page: int, out: list[M.Block], shift: tuple[float, float] = (0.0, 0.0)
+) -> None:
     btype = node.get("block_type", "")
     children = node.get("children") or []
     if btype in _GROUPS and children:
         for child in children:
-            _leaf_blocks(child, page, out)
+            _leaf_blocks(child, page, out, shift)
         return
     html = node.get("html") or ""
     level = 0
@@ -82,7 +107,7 @@ def _leaf_blocks(node: dict, page: int, out: list[M.Block]) -> None:
             id=f"p{page}-{len(out)}",
             kind=_KIND.get(btype, M.OTHER),
             page=page,
-            bbox=_bbox_of(node["polygon"]),
+            bbox=_bbox_of(node["polygon"], shift),
             marker_type=btype,
             level=level,
             continues="has-continuation" in html[:120],
@@ -163,8 +188,12 @@ def ingest(marker_json: dict, doc: pymupdf.Document) -> Ingested:
             result.hidden_lines += hidden
             result.hidden_pages.append(pno)
         blocks: list[M.Block] = []
-        for child in (by_page.get(pno) or {}).get("children") or []:
-            _leaf_blocks(child, pno, blocks)
+        node = by_page.get(pno) or {}
+        shift = marker_shift(page, node)
+        if shift != (0.0, 0.0):
+            result.shifted_pages += 1
+        for child in node.get("children") or []:
+            _leaf_blocks(child, pno, blocks, shift)
         result.marker_blocks += len(blocks)
 
         orphans = _assign(pd.lines, blocks)

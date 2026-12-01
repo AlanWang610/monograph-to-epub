@@ -14,7 +14,12 @@ Everything in it is optional::
     isbn: "9780822346951"
     language: en
     notes: endnote              # force the note style: endnote | footnote | none
-    marker_mode: no_ocr         # no_ocr | fast
+    folder: my-book-in-parts    # or: the folder a book in parts sits in
+    source: scanned             # force the source kind: digital | scanned
+    ocr: local                  # where scanned pages are read: local | modal | fast
+    order: [front.pdf, ch1.pdf] # a book in parts: the order of the part files
+    drop_pages:                 # a book in parts: pages to leave out, by part file
+      ch1.pdf: [1]
     page_label_offset: 0        # printed number = PDF page number - offset
     sections:                   # replaces detected structure entirely
       - {page: 19, title: "Introduction", role: chapter}
@@ -55,7 +60,9 @@ class BookConfig:
     isbn: str = ""
     language: str = "en"
     notes: str = "auto"
-    marker_mode: str = "no_ocr"
+    marker_mode: str = ""  # set from the source kind unless forced
+    source: str = "auto"  # auto | digital | scanned
+    ocr: str = ""  # where scanned pages are read: local | modal | fast
     page_label_offset: int | None = None
     sections: list[dict] = field(default_factory=list)
     block_types: dict[str, str] = field(default_factory=dict)
@@ -74,7 +81,13 @@ def slugify(text: str, max_words: int = 6) -> str:
     return "-".join(words[:max_words]) or "book"
 
 
-def find_override(books_dir: Path, sha256: str) -> tuple[dict, str]:
+def find_override(books_dir: Path, sha256: str | list[str], name: str = "") -> tuple[dict, str]:
+    """The override file for a book.
+
+    It is matched by the hash of the PDF, by the hash of any of a book's
+    parts, or by ``folder:`` naming the folder the parts are in.
+    """
+    hashes = [sha256] if isinstance(sha256, str) else list(sha256)
     if not books_dir.is_dir():
         return {}, ""
     for path in sorted(books_dir.glob("*.y*ml")):
@@ -83,7 +96,9 @@ def find_override(books_dir: Path, sha256: str) -> tuple[dict, str]:
         except yaml.YAMLError as exc:
             raise ValueError(f"{path}: invalid YAML: {exc}") from exc
         key = str(data.get("sha256", "")).lower().strip()
-        if len(key) >= 8 and sha256.startswith(key):
+        if len(key) >= 8 and any(h.startswith(key) for h in hashes):
+            return data, str(path)
+        if name and str(data.get("folder", "")).strip() == name:
             return data, str(path)
     return {}, ""
 
@@ -126,10 +141,19 @@ def _from_filename(name: str) -> dict[str, str]:
 
 
 def build_config(
-    pdf: Path, profile: PdfProfile, books_dir: Path, front_text: str = ""
+    name: str,
+    profile: PdfProfile,
+    data: dict,
+    override_file: str = "",
+    front_text: str = "",
+    is_folder: bool = False,
 ) -> BookConfig:
-    data, path = find_override(books_dir, profile.sha256)
-    cfg = BookConfig(override_file=path)
+    """Settle the book's settings and metadata.
+
+    ``name`` is the PDF's file name, or the name of the folder of parts.
+    ``data`` is the content of the override file, empty when there is none.
+    """
+    cfg = BookConfig(override_file=override_file)
 
     def take(field_name: str, value, origin: str) -> None:
         if value and not getattr(cfg, field_name):
@@ -146,6 +170,8 @@ def build_config(
         "language",
         "notes",
         "marker_mode",
+        "source",
+        "ocr",
     ):
         if data.get(key):
             setattr(cfg, key, str(data[key]))
@@ -184,8 +210,8 @@ def build_config(
         if m:
             take("publisher", m.group(1).strip(), "copyright-page")
 
-    # 4. file name
-    guess = _from_filename(pdf.name)
+    # 4. file name, or the name of the folder the parts are in
+    guess = {"title": re.sub(r"[_]+", " ", name).strip()} if is_folder else _from_filename(name)
     take("title", guess.get("title", ""), "file-name")
     if not cfg.authors and guess.get("author"):
         cfg.authors = [guess["author"]]
@@ -195,7 +221,7 @@ def build_config(
     take("isbn", guess.get("isbn", ""), "file-name")
 
     if not cfg.title:
-        cfg.title, cfg.source["title"] = pdf.stem, "file-name"
+        cfg.title, cfg.source["title"] = Path(name).stem, "file-name"
     # split "Title: Subtitle" for a tidy slug; the full title is kept for display
     if not cfg.slug:
         surname = cfg.authors[0].split()[-1] if cfg.authors else ""

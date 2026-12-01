@@ -140,6 +140,13 @@ class SynthBook:
     def space(self, pts: float = 10.0) -> None:
         self.y += pts
 
+    def stamp(self, text: str) -> None:
+        """A line in the bottom margin, as a platform stamps each page it serves."""
+        y = HEIGHT - 28
+        self.page.insert_text((LEFT, y), text, fontname="helv", fontsize=7)
+        length = pymupdf.get_text_length(text, "helv", 7)
+        self._record("Text", (LEFT, y - 7, LEFT + length, y + 2), f"<p>{text}</p>")
+
     # ---- output ---------------------------------------------------------------
 
     def marker_json(self) -> dict:
@@ -230,3 +237,143 @@ def endnote_book() -> SynthBook:
     b.lines(["1. Market record, early season."] + filler(8, 10), size=SMALL)
     b.lines(["2. Archive letter, gathered with the others."] + filler(8, 11), size=SMALL)
     return b
+
+
+def chapter_notes_book() -> SynthBook:
+    """Three essays whose notes are printed at the end of each.
+
+    The first essay's notes open with an unnumbered acknowledgment and are
+    followed by a list of references, which belongs to the body.
+    """
+    b = SynthBook()
+    b.new_page()  # 0: title page
+    b.heading("A Volume of Essays", size=20)
+    b.lines(["Edited by Test Editor"], indent=0)
+
+    b.new_page()  # 1
+    b.bookmark("1. The Harbor Ledgers")
+    b.heading("1")
+    b.heading("The Harbor Ledgers")
+    b.lines(filler(9, 1) + ["and the first claim rests on the ledger.^1^"], indent=0)
+    b.lines(filler(9, 2) + ["and a second claim follows it.^2^"])
+
+    b.new_page(head="The Harbor Ledgers", folio=2)  # 2
+    b.lines(filler(8, 3) + ["and a third claim closes the essay.^3^"], indent=0)
+    b.space(14)
+    b.lines(["Notes"], indent=0, font="hebo", size=11, btype="SectionHeader")
+    b.lines(["* With thanks to the village archive for its patience."], size=SMALL, indent=0)
+    b.lines(
+        ["1. Harbor ledger for the winter season, folio three,", "kept in the village archive."],
+        size=SMALL,
+    )
+    b.lines(["2. The same ledger, folio nine."], size=SMALL)
+    b.lines(["3. A letter carried along the river."], size=SMALL)
+    b.space(14)
+    b.lines(["References"], indent=0, font="hebo", size=11, btype="SectionHeader")
+    b.lines(["Ledger, Harbor. Winter Records. Village Press."], size=SMALL, indent=0)
+    b.lines(["Letter, River. Later Records. Village Press."], size=SMALL, indent=0)
+
+    b.new_page()  # 3
+    b.bookmark("2. The Market Letters")
+    b.heading("2")
+    b.heading("The Market Letters")
+    b.lines(filler(9, 4) + ["which the first note of this essay records.^1^"], indent=0)
+    b.lines(filler(9, 5) + ["and the essay turns to its second source.^2^"])
+
+    b.new_page(head="The Market Letters", folio=4)  # 4
+    b.lines(filler(8, 6) + ["and here the essay ends."], indent=0)
+    b.space(14)
+    b.lines(["Notes"], indent=0, font="hebo", size=11, btype="SectionHeader")
+    b.lines(["1. Market record, early season."], size=SMALL)
+    b.lines(["2. Archive letter, gathered with the others."], size=SMALL)
+
+    b.new_page()  # 5
+    b.bookmark("Afterword")
+    b.heading("Afterword")
+    b.lines(filler(9, 7) + ["and the volume closes without a note."], indent=0)
+    return b
+
+
+# ---- a book delivered in parts ---------------------------------------------------
+
+STAMP = "Downloaded from books.example.org by a reader on 3 May 2021"
+COVER_LINES = [
+    "This content was downloaded from books.example.org",
+    "All use is subject to the terms and conditions of use",
+    "Your use of this archive indicates that you accept the terms",
+    "For more information about this book write to the publisher",
+]
+ESSAYS = ["The Harbor Ledgers", "The Market Letters", "The Winter Archive"]
+
+
+def _last_page(b: SynthBook, title: str, folio: int, seed: int, stamp: bool) -> None:
+    b.new_page(head=title, folio=folio)
+    if stamp:
+        b.stamp(STAMP)
+    b.lines(filler(8, seed + 4) + ["and here the essay ends."], indent=0)
+    b.space(14)
+    b.lines(["Notes"], indent=0, font="hebo", size=11, btype="SectionHeader")
+    b.lines([f"1. Record {seed}, early season."], size=SMALL)
+    b.lines([f"2. Letter {seed}, gathered with the others."], size=SMALL)
+
+
+def essay_part(number: int, cover: bool = True, stamp: bool = True, repeat_prev: bool = False):
+    """One essay as its own PDF: three pages, printed 3n-2 to 3n."""
+    title = ESSAYS[number - 1]
+    first = 3 * number - 2
+    seed = 10 * number
+    b = SynthBook()
+    if cover:
+        b.new_page()
+        b.lines(["Books Example Archive"], indent=0, font="hebo", size=14, btype="SectionHeader")
+        b.space(10)
+        b.lines([f"Chapter title: {title}"], indent=0)
+        b.lines(COVER_LINES, indent=0)
+    if repeat_prev:  # the platform cut this part one page early
+        _last_page(b, ESSAYS[number - 2], first - 1, seed - 10, stamp)
+    b.new_page()
+    if stamp:
+        b.stamp(STAMP)
+    b.heading(str(number))
+    b.heading(title)
+    b.lines(filler(9, seed) + [f"and the first claim of essay {number} is made.^1^"], indent=0)
+    b.lines(filler(9, seed + 1) + ["and a second claim follows it.^2^"])
+    b.new_page(head=title, folio=first + 1)
+    if stamp:
+        b.stamp(STAMP)
+    b.lines(filler(11, seed + 2) + ["and the essay goes on."], indent=0)
+    b.lines(filler(10, seed + 3) + ["with more of the same."])
+    _last_page(b, title, first + 2, seed, stamp)
+    return b
+
+
+def front_part() -> SynthBook:
+    b = SynthBook()
+    b.new_page()
+    b.heading("A Volume in Parts", size=20)
+    b.lines(["Edited by Test Editor"], indent=0)
+    b.new_page()
+    b.heading("Contents")
+    b.lines([f"{i + 1}. {t}     {3 * i + 1}" for i, t in enumerate(ESSAYS)], indent=0)
+    return b
+
+
+def parts_book(folder: Path, skip: tuple[int, ...] = (), **kw) -> dict[str, dict]:
+    """Write a book as a folder of PDFs and return Marker's tree for each file.
+
+    File names sort in the wrong order on purpose: essay 1 is ``ch-c.pdf``.
+    Essay 2 repeats the last page of essay 1.
+    """
+    folder.mkdir(parents=True, exist_ok=True)
+    names = {1: "ch-c.pdf", 2: "ch-a.pdf", 3: "ch-b.pdf"}
+    trees: dict[str, dict] = {}
+    front = front_part()
+    front.save(folder / "00-front.pdf")
+    trees["00-front.pdf"] = front.marker_json()
+    for n, name in names.items():
+        if n in skip:
+            continue
+        part = essay_part(n, repeat_prev=(n == 2 and 1 not in skip), **kw)
+        part.save(folder / name)
+        trees[name] = part.marker_json()
+    return trees

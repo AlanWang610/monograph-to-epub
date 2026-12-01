@@ -13,14 +13,15 @@ import pymupdf
 
 from m2e import model as M
 from m2e.bookmeta import BookConfig, build_config, meta_yaml
-from m2e.marker_run import MARKER_VERSION, run_marker
-from m2e.probe import PdfProfile, probe
+from m2e.marker_run import MARKER_VERSION, merge_marker_pages, run_marker, run_marker_many
+from m2e.probe import PdfProfile
 from m2e.report import HARD, INFO, SOFT, Report
+from m2e.source import SMALL_GAP, BookInput, load_book
 from m2e.stage2.emit import SKIP_ROLES, emit_book
 from m2e.stage2.figures import extract_figures, render_cover
 from m2e.stage2.furniture import detect_furniture
 from m2e.stage2.ingest import Ingested, ingest
-from m2e.stage2.notes import NotesResult, run_endnotes
+from m2e.stage2.notes import NotesResult, detach_chapter_notes, run_endnotes
 from m2e.stage2.paragraphs import AssemblyStats, Joiner, assemble_section, find_heading_styles
 from m2e.stage2.structure import build_structure
 from m2e.stage2.textfix import apply_textfix
@@ -75,24 +76,51 @@ def _source_chars(
     return total
 
 
-def convert(pdf: Path, opts: Options, log=print) -> Result:
+def _stage1(book_in: BookInput, cfg: BookConfig, opts: Options, log) -> tuple[dict, bool]:
+    """Marker's page tree for the whole book, and whether it all came from cache."""
+    mode = cfg.marker_mode or "no_ocr"
+    if not book_in.is_parts:
+        part = book_in.parts[0]
+        res = run_marker(part.path, part.sha256, opts.work, mode=mode, log=log)
+        return res.load(), res.from_cache
+    results = run_marker_many(
+        [(p.path, p.sha256) for p in book_in.parts], opts.work, mode=mode, log=log
+    )
+    trees = [r.load() for r in results]
+    return merge_marker_pages(trees, book_in.page_map), all(r.from_cache for r in results)
+
+
+def convert(path: Path, opts: Options, log=print) -> Result:
+    """Convert a PDF, or a folder of PDF parts, into one EPUB."""
     started = time.time()
-    pdf = Path(pdf)
-    profile: PdfProfile = probe(pdf)
-    profile.check_in_scope()
+    book_in = load_book(Path(path), opts.work, opts.books_dir, log=log)
+    for part in book_in.parts:
+        part.profile.check_in_scope()
+    profile: PdfProfile = book_in.profile
+    pdf = book_in.pdf
 
     doc = pymupdf.open(pdf)
-    cfg: BookConfig = build_config(pdf, profile, opts.books_dir, _front_text(doc))
+    cfg: BookConfig = build_config(
+        book_in.name,
+        profile,
+        book_in.override,
+        book_in.override_file,
+        _front_text(doc),
+        is_folder=book_in.is_parts,
+    )
     if opts.marker_mode:
         cfg.marker_mode = opts.marker_mode
     if opts.notes:
         cfg.notes = opts.notes
     slug = cfg.slug
+    packaging = f"{len(book_in.parts)} parts, " if book_in.is_parts else ""
     log(
-        f"[{slug}] {profile.page_count} pages, markers: {profile.marker_encoding}, hyphens: {profile.hyphen_encoding}"
+        f"[{slug}] {packaging}{profile.page_count} pages, markers: {profile.marker_encoding}, hyphens: {profile.hyphen_encoding}"
     )
 
-    report = Report(slug=slug, source=pdf.name, title=cfg.full_title, authors=cfg.authors)
+    source_name = book_in.name + (f" ({len(book_in.parts)} parts)" if book_in.is_parts else "")
+    report = Report(slug=slug, source=source_name, title=cfg.full_title, authors=cfg.authors)
+    report.warnings += book_in.warnings
     build = opts.work / "build" / slug
     out_dir = opts.out_dir or (opts.work / "out" / slug)
     for d in (build, out_dir):
@@ -102,22 +130,29 @@ def convert(pdf: Path, opts: Options, log=print) -> Result:
         shutil.rmtree(images_dir)
 
     # ---- stage 1 ---------------------------------------------------------
-    marker = run_marker(pdf, profile.sha256, opts.work, mode=cfg.marker_mode, log=log)
+    marker_json, marker_cached = _stage1(book_in, cfg, opts, log)
 
     # ---- stage 2 ---------------------------------------------------------
-    ing = ingest(marker.load(), doc)
+    ing = ingest(marker_json, doc)
     for b in ing.blocks():
         if b.id in cfg.block_types:
             b.kind = cfg.block_types[b.id]
     fixes = apply_textfix(ing)
-    fur = detect_furniture(ing, profile)
+    fur = detect_furniture(ing, profile, book_in.segments if book_in.is_parts else None)
     if cfg.page_label_offset is not None:
         fur.labels = [
             str(i + 1 - cfg.page_label_offset) if i + 1 - cfg.page_label_offset >= 1 else ""
             for i in range(len(ing.pages))
         ]
         fur.label_source = "override"
-    st = build_structure(ing, fur, profile, doc, {"sections": cfg.sections})
+    st = build_structure(
+        ing,
+        fur,
+        profile,
+        doc,
+        {"sections": cfg.sections},
+        part_starts=book_in.part_starts if book_in.is_parts else None,
+    )
     report.warnings += st.warnings
 
     emitted = [s for s in st.sections if s.role not in (M.COVER, "contents")]
@@ -127,6 +162,9 @@ def convert(pdf: Path, opts: Options, log=print) -> Result:
     figs = extract_figures(doc, ing, profile, images_dir, skip_pages=skip)
 
     joiner = Joiner(profile.hyphen_encoding, ing)
+    chapter_groups = {}
+    if cfg.notes not in ("none", "footnote"):
+        chapter_groups = detach_chapter_notes(st.sections, ing, st, joiner)
     heading_levels = find_heading_styles(ing, st, profile)
     stats = AssemblyStats()
     swallowed: set[str] = set()
@@ -147,7 +185,7 @@ def convert(pdf: Path, opts: Options, log=print) -> Result:
     if cfg.notes == "footnote":
         raise ValueError("footnote-style notes are not implemented yet (scope.md, Phase 2)")
     if cfg.notes != "none":
-        notes = run_endnotes(st.sections, ing, st, joiner)
+        notes = run_endnotes(st.sections, ing, st, joiner, chapter_groups)
     ignore = set(cfg.ignore_superscripts)
     notes.unlinked_markers = [m for m in notes.unlinked_markers if m not in ignore]
 
@@ -198,6 +236,7 @@ def convert(pdf: Path, opts: Options, log=print) -> Result:
         fixes,
         swallowed,
         cfg,
+        book_in,
     )
     report.stats.update(
         pages=profile.page_count,
@@ -218,8 +257,8 @@ def convert(pdf: Path, opts: Options, log=print) -> Result:
         hyphens_kept=joiner.stats["hyphen-kept"],
         hyphens_uncertain=joiner.stats["hyphen-uncertain"],
         marker_version=MARKER_VERSION,
-        marker_mode=cfg.marker_mode,
-        marker_from_cache=str(marker.from_cache),
+        marker_mode=cfg.marker_mode or "no_ocr",
+        marker_from_cache=str(marker_cached),
         pandoc_version=pandoc_version(),
         structure_source=st.source,
         page_label_source=fur.label_source,
@@ -276,6 +315,7 @@ def _validate(
     fixes,
     swallowed,
     cfg,
+    book_in,
 ) -> None:
     # ---- hard ------------------------------------------------------------
     marker_items: list[str] = []
@@ -389,7 +429,56 @@ def _validate(
         survivors,
     )
 
+    if book_in.is_parts:
+        big = [g for g in book_in.gaps if g.size > SMALL_GAP]
+        items = [
+            f"printed pages {g.label()} are not supplied (before {g.before})"
+            + (f": {'; '.join(g.titles[:4])}" if g.titles else "")
+            for g in big
+        ] + book_in.overlaps
+        report.add(
+            "Printed page numbers run across parts without a gap or an overlap",
+            SOFT,
+            not items,
+            f"{len(big)} gaps that look like a missing part, {len(book_in.overlaps)} overlaps",
+            items,
+        )
+
     # ---- info ------------------------------------------------------------
+    if book_in.is_parts:
+        dropped = sum(len(p.dropped) for p in book_in.parts)
+        small = [g for g in book_in.gaps if g.size <= SMALL_GAP]
+        report.add(
+            "Parts",
+            INFO,
+            True,
+            f"{len(book_in.parts)} parts joined, {dropped} pages dropped, "
+            f"{len(small)} gaps of one or two pages (blank or part-title pages not supplied)",
+            [
+                f"{p.path.name} page {i + 1}: {why}"
+                for p in book_in.parts
+                for i, why in p.dropped.items()
+            ]
+            + book_in.duplicates,
+        )
+        report.stats["parts"] = [
+            {
+                "file": p.path.name,
+                "first_page": p.joined_start + 1,
+                "pages": len(p.keep),
+                "dropped": len(p.dropped),
+                "printed": p.printed_range(),
+                "source": "scanned" if p.scanned else "born-digital",
+            }
+            for p in book_in.parts
+        ]
+    if fur.stamps:
+        report.add(
+            "Download stamps removed",
+            INFO,
+            True,
+            f"{fur.stamps} lines that repeat at the same place on most pages",
+        )
     if ing.hidden_lines:
         report.add(
             "Text hidden by PDF tagging, recovered",
@@ -416,6 +505,15 @@ def _validate(
             INFO,
             True,
             f"{weak} markers have no superscript in the text layer and were located by sequence",
+        )
+    unnumbered = sum(g.unnumbered for g in notes.groups)
+    if unnumbered:
+        report.add(
+            "Notes printed without a number",
+            INFO,
+            True,
+            f"{unnumbered} notes marked by a symbol or by nothing are kept at the head of "
+            "their chapter's notes, without a link from the text",
         )
     if joiner.stats["hyphen-uncertain"]:
         report.add(

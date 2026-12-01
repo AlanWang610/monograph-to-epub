@@ -31,6 +31,8 @@ _SPACES = re.compile(r"[ \t\u2000-\u200a\u202f\u205f\u3000]+")
 _LEAD_WORD = re.compile(r"^[^A-Za-zÀ-ɏ]*([A-Za-zÀ-ɏ]+)")
 _TAIL_WORD = re.compile(r"([A-Za-zÀ-ɏ]+)$")
 _DIGITS = re.compile(r"\d{1,3}")
+# a bare note number glued to the end of a word or to closing punctuation
+_GLUED_NUMBER = re.compile(r"(?<=[A-Za-zÀ-ɏ.,;:!?”’)\]])(\d{1,3})(?=$|[\s—–)\]”’,.;:])")
 # prefixes that form hyphenated compounds rather than closed words
 _HYPHEN_PREFIXES = frozenset({"well", "self", "half", "cross", "quasi", "pseudo"})
 _CAPTION_LEAD = re.compile(
@@ -179,6 +181,24 @@ def line_runs(ln: M.Line) -> list[M.Run]:
     return runs
 
 
+def swallowed_markers(block: M.Block) -> list[M.Run]:
+    """Possible note markers in text that is kept as an image.
+
+    A table stays an image, so a note cited inside it would lose its marker.
+    The candidates are carried by the figure and linked like any others;
+    those that turn out not to be markers are dropped.
+    """
+    out: list[M.Run] = []
+    for ln in block.lines:
+        for r in line_runs(ln):
+            if r.cand:
+                out.append(M.Run(r.text, sup=True, cand=r.cand, strength=3))
+            elif r.kind == M.R_TEXT:
+                for m in _GLUED_NUMBER.finditer(r.text):
+                    out.append(M.Run(m.group(1), sup=True, cand=int(m.group(1)), strength=1))
+    return out
+
+
 def tidy(runs: list[M.Run]) -> list[M.Run]:
     """Drop soft hyphens, normalise spaces, merge runs of one style."""
     out: list[M.Run] = []
@@ -215,6 +235,19 @@ def tidy(runs: list[M.Run]) -> list[M.Run]:
             break
         out.pop()
     return out
+
+
+# the same, with a bare note number after the closing punctuation
+_TERMINAL_MARKED = re.compile(_TERMINAL.pattern[:-1] + "[0-9]{0,3}$")
+
+
+def ends_sentence(para: M.Para) -> bool:
+    """Does the paragraph end at the end of a sentence?
+
+    A note marker after the full stop does not make it unfinished.
+    """
+    text = "".join(r.text for r in para.runs if r.kind == M.R_TEXT and not r.cand).rstrip()
+    return bool(_TERMINAL_MARKED.search(text))
 
 
 def _first_text(runs: list[M.Run]) -> str:
@@ -313,6 +346,8 @@ def find_heading_styles(
     for b in ing.blocks():
         if b.page not in chapter_pages or b.id in st.opener_ids or not b.lines:
             continue
+        if b.id in st.note_ids:
+            continue
         if b.kind not in (M.TEXT, M.HEADING):
             continue
         key = _style_of(b)
@@ -385,18 +420,19 @@ def assemble_section(
 ) -> list[M.Para]:
     out: list[M.Para] = []
     figures = figures or {}
+    skip = st.opener_ids | st.note_ids  # titles, and notes lifted out of the chapter
 
     # dominant text size of this section
     sizes: Counter[float] = Counter()
     for pno in range(sec.start, sec.end + 1):
         for b in ing.pages[pno].blocks:
-            if b.kind in (M.TEXT, M.LIST) and b.id not in st.opener_ids:
+            if b.kind in (M.TEXT, M.LIST) and b.id not in skip:
                 sizes[b.size] += sum(len(ln.text) for ln in b.lines)
     sec_size = sizes.most_common(1)[0][0] if sizes else profile.body_size
     styles: Counter[tuple[str, float]] = Counter()
     for pno in range(sec.start, sec.end + 1):
         for b in ing.pages[pno].blocks:
-            if b.id not in st.opener_ids:
+            if b.id not in skip:
                 for ln in b.lines:
                     styles[ln.dominant()] += len(ln.text)
     sec_style = styles.most_common(1)[0][0] if styles else (profile.body_font, profile.body_size)
@@ -408,7 +444,7 @@ def assemble_section(
 
     for pno in range(sec.start, sec.end + 1):
         pg = ing.pages[pno]
-        blocks = [b for b in pg.blocks if b.id not in st.opener_ids]
+        blocks = [b for b in pg.blocks if b.id not in skip]
         label = fur.labels[pno] if pno < len(fur.labels) else ""
         if label:
             pending_breaks.append(label)
@@ -422,8 +458,12 @@ def assemble_section(
         for b in blocks:
             if not b.lines:
                 continue
-            if covered and any(_inside(b.bbox, c) for c in covered):
-                continue  # text drawn inside a figure or table that is kept as an image
+            if covered:
+                host = next((f for f in figs if f.swallow_text and _inside(b.bbox, f.bbox)), None)
+                if host is not None:
+                    # text drawn inside a figure or table that is kept as an image
+                    host.para.runs.extend(swallowed_markers(b))
+                    continue
             style = _style_of(b)
             text = b.text.strip()
             short = len(b.lines) <= 3 and len(text) <= 200
@@ -533,7 +573,7 @@ def assemble_section(
                         last_text.cont_inset is None
                         or abs(here_inset - last_text.cont_inset) <= half_em
                     )
-                    and (last_block.continues or not _TERMINAL.search(last_text.text.rstrip()))
+                    and (last_block.continues or not ends_sentence(last_text))
                 ):
                     nxt = lines_to_runs(lines, joiner)
                     runs = last_text.runs

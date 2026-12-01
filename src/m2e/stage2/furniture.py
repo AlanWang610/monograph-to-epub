@@ -77,6 +77,8 @@ class Furniture:
     body_top: float = 0.0
     body_bottom: float = 0.0
     removed_lines: int = 0
+    stamps: int = 0  # lines repeated at one spot on most pages: download stamps
+    filled_labels: int = 0  # pages numbered from their neighbours, not from their own folio
     running_heads: dict[int, str] = field(default_factory=dict)  # page -> head text
     folios: dict[int, tuple[str, int]] = field(default_factory=dict)
     label_conflicts: int = 0
@@ -91,9 +93,53 @@ def _band(values: list[float], pages: int, min_share: float = 0.3) -> float | No
     return float(y) if n >= min_share * pages else None
 
 
-def detect_furniture(ing: Ingested, profile: PdfProfile) -> Furniture:
+def _stamp_lines(ing: Ingested) -> set[int]:
+    """Lines printed at the same spot, with the same words, on most pages.
+
+    A platform stamps every page it serves ("Downloaded from ... on ...").
+    Digits are masked so that a date or a counter in the stamp does not hide
+    the repetition.
+    """
+    seen: dict[tuple, list[M.Line]] = {}
+    pages_with_text = 0
+    for pg in ing.pages:
+        keys = set()
+        for b in pg.blocks:
+            for ln in b.lines:
+                text = re.sub(r"[0-9]+", "#", " ".join(ln.text.split()).lower())
+                if len(text) < 12:
+                    continue
+                key = (text, round(ln.yc / 4), round(ln.x0 / 6))
+                if key not in keys:
+                    keys.add(key)
+                    seen.setdefault(key, []).append(ln)
+        pages_with_text += bool(keys)
+    need = max(5, 0.5 * pages_with_text)
+    out: set[int] = set()
+    for lines in seen.values():
+        if len(lines) < need:
+            continue
+        # A running head with the page number in it also repeats, but its
+        # number changes from page to page. A stamp's date does not.
+        numbers = [f[1] for f in (folio_of(ln.text) for ln in lines) if f]
+        if len(set(numbers)) > 0.5 * len(lines):
+            continue
+        out.update(id(ln) for ln in lines)
+    return out
+
+
+def detect_furniture(
+    ing: Ingested, profile: PdfProfile, segments: list[tuple[int, int]] | None = None
+) -> Furniture:
+    """Find and remove page furniture, and settle each page's printed number.
+
+    ``segments`` are the page ranges of the parts of a book that arrived in
+    parts. Printed numbers are then worked out part by part, because pages
+    missing between parts shift the count.
+    """
     pages = [pg for pg in ing.pages if pg.lines]
     n_pages = max(len(pages), 1)
+    stamps = _stamp_lines(ing)
 
     # A line is "marked" if Marker called its block a page header or footer.
     marked: set[int] = set()
@@ -110,14 +156,18 @@ def detect_furniture(ing: Ingested, profile: PdfProfile) -> Furniture:
         return [ln for b in pg.blocks for ln in b.lines]
 
     tops, bottoms = [], []
+    clear: dict[int, float] = {}  # white space between an edge line and the text next to it
     for pg in pages:
-        lines = all_lines(pg)
+        lines = sorted((ln for ln in all_lines(pg) if id(ln) not in stamps), key=lambda ln: ln.yc)
         if not lines:
             continue
-        top = min(lines, key=lambda ln: ln.yc)
-        bot = max(lines, key=lambda ln: ln.yc)
+        top, bot = lines[0], lines[-1]
         tops.append(top)
         bottoms.append(bot)
+        inner_top = [ln for ln in lines if ln.y0 > top.yc]
+        inner_bot = [ln for ln in lines if ln.y1 < bot.yc]
+        clear[id(top)] = (min(ln.y0 for ln in inner_top) - top.y1) if inner_top else 1e9
+        clear.setdefault(id(bot), (bot.y0 - max(ln.y1 for ln in inner_bot)) if inner_bot else 1e9)
 
     def furniture_band(cands: list[M.Line]) -> float | None:
         y = _band([ln.yc for ln in cands], n_pages)
@@ -128,6 +178,13 @@ def detect_furniture(ing: Ingested, profile: PdfProfile) -> Furniture:
             return None
         marker_share = sum(1 for ln in at if id(ln) in marked) / len(at)
         folio_share = sum(1 for ln in at if folio_of(ln.text)) / len(at)
+        if marker_share < 0.5 and folio_share >= 0.6:
+            # A running head or foot stands clear of the text block. The last
+            # line of a full page sits at the same height on every page too,
+            # and may end in a note number, but it is set tight to the text.
+            gaps = sorted(clear[id(ln)] / max(ln.y1 - ln.y0, 1.0) for ln in at)
+            if gaps[len(gaps) // 2] < 0.6:
+                return None
         return y if (marker_share >= 0.5 or folio_share >= 0.6) else None
 
     header_y = furniture_band(tops)
@@ -142,7 +199,7 @@ def detect_furniture(ing: Ingested, profile: PdfProfile) -> Furniture:
     # excluded.
     first_y, last_y = [], []
     for pg in pages:
-        body = [ln for ln in all_lines(pg) if not in_band(ln)]
+        body = [ln for ln in all_lines(pg) if not in_band(ln) and id(ln) not in stamps]
         if len(body) >= 8:
             first_y.append(min(ln.y0 for ln in body))
             last_y.append(max(ln.y1 for ln in body))
@@ -161,6 +218,10 @@ def detect_furniture(ing: Ingested, profile: PdfProfile) -> Furniture:
     for pg in ing.pages:
         doomed: set[int] = set()
         for ln in all_lines(pg):
+            if id(ln) in stamps:
+                doomed.add(id(ln))  # a stamp carries no page number or running head
+                fur.stamps += 1
+                continue
             outside = ln.y1 < body_top - 2 or ln.y0 > body_bottom + 2
             is_fur = False
             if in_band(ln):
@@ -194,7 +255,7 @@ def detect_furniture(ing: Ingested, profile: PdfProfile) -> Furniture:
         if b.kind in (M.HEADER, M.FOOTER):
             b.kind = M.TEXT
 
-    _assign_labels(fur, profile, len(ing.pages))
+    _assign_labels(fur, profile, len(ing.pages), segments)
     return fur
 
 
@@ -216,13 +277,46 @@ def _strip_folio(text: str) -> str:
     return re.sub(r"\s+", " ", t).strip(" •·|")
 
 
-def _assign_labels(fur: Furniture, profile: PdfProfile, n: int) -> None:
+def _label_segment(fur: Furniture, first: int, last: int) -> bool:
+    """Number the pages of one part from its own folios."""
+    done = False
+    span = last - first + 1
+    arabic = {p: v for p, (k, v) in fur.folios.items() if k == "arabic" and first <= p <= last}
+    if arabic:
+        offsets = Counter(p - v for p, v in arabic.items())
+        offset, count = offsets.most_common(1)[0]
+        if count >= 2 or len(offsets) == 1 or span <= 3:
+            fur.label_conflicts += len(arabic) - count
+            for p in range(first, last + 1):
+                if p - offset >= 1:
+                    fur.labels[p] = str(p - offset)
+                    fur.filled_labels += p not in arabic
+                    done = True
+    roman = {p: v for p, (k, v) in fur.folios.items() if k == "roman" and first <= p <= last}
+    if roman:
+        offset = Counter(p - v for p, v in roman.items()).most_common(1)[0][0]
+        for p in range(first, last + 1):
+            if not fur.labels[p] and p - offset >= 1:
+                fur.labels[p] = int_to_roman(p - offset)
+                done = True
+    return done
+
+
+def _assign_labels(
+    fur: Furniture, profile: PdfProfile, n: int, segments: list[tuple[int, int]] | None = None
+) -> None:
     if profile.has_page_labels:
         fur.labels = list(profile.page_labels)
         fur.label_source = "pdf-labels"
         for pno, (kind, val) in fur.folios.items():
             if kind == "arabic" and fur.labels[pno].isdigit() and int(fur.labels[pno]) != val:
                 fur.label_conflicts += 1
+        return
+
+    if segments and len(segments) > 1:
+        labelled = [_label_segment(fur, a, b) for a, b in segments]
+        if any(labelled):
+            fur.label_source = "folios"
         return
 
     arabic = {p: v for p, (k, v) in fur.folios.items() if k == "arabic"}
@@ -260,6 +354,7 @@ def _assign_labels(fur: Furniture, profile: PdfProfile, n: int) -> None:
             value = trusted[ref] + (pno - ref)
         if value >= 1:
             fur.labels[pno] = str(value)
+            fur.filled_labels += pno not in trusted
 
     if roman:
         roffsets = Counter(p - v for p, v in roman.items())

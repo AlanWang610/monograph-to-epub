@@ -117,6 +117,7 @@ class Structure:
     source: str
     warnings: list[str] = field(default_factory=list)
     opener_ids: set[str] = field(default_factory=set)  # title blocks to drop from the body
+    note_ids: set[str] = field(default_factory=set)  # chapter-end note blocks, emitted as notes
 
 
 @dataclass
@@ -124,6 +125,7 @@ class _Start:
     page: int
     title: str
     hint: str = ""  # role suggested by where the entry came from
+    byline: str = ""  # chapter author, in an edited volume
 
 
 # ---- typography helpers ----------------------------------------------------
@@ -200,8 +202,43 @@ def opener_blocks(
     return out
 
 
+_NAME_GLUE = frozenset(
+    "and & de del della van von der den la le da di du dos y bin al with".split()
+)
+
+
+def looks_like_names(text: str) -> bool:
+    """A line of personal names: capitalised words, initials and connectives."""
+    tokens = [t for t in re.split(r"[ ,]+", text.strip()) if t]
+    if not 2 <= len(tokens) <= 16 or any(ch.isdigit() for ch in text):
+        return False
+    if any(ch in text for ch in ':;!?“”"'):
+        return False
+    return all(t.lower() in _NAME_GLUE or t[0].isupper() for t in tokens)
+
+
+def title_and_byline(blocks: list[M.Block], solo: set[str]) -> tuple[str, str, str]:
+    """(number, title, byline) of an opener in an edited volume.
+
+    ``solo`` holds the lines that stand alone in the printed Contents, with
+    no page number: there, a chapter's authors are listed under its title.
+    The last display line of an opener is the byline when it reads as names
+    and is one of those lines.
+    """
+    number, pieces = _opener_pieces(blocks)
+    byline = ""
+    if len(pieces) >= 2 and looks_like_names(pieces[-1]) and norm(pieces[-1]) in solo:
+        byline = pieces.pop()
+    return number, _compose_title(number, pieces), byline
+
+
 def title_from_opener(blocks: list[M.Block]) -> tuple[str, str]:
     """(number, title) composed from the display lines of an opener."""
+    number, pieces = _opener_pieces(blocks)
+    return number, _compose_title(number, pieces)
+
+
+def _opener_pieces(blocks: list[M.Block]) -> tuple[str, list[str]]:
     parts: list[tuple[str, tuple]] = []
     for b in blocks:
         for ln in b.lines:
@@ -209,7 +246,8 @@ def title_from_opener(blocks: list[M.Block]) -> tuple[str, str]:
             if not text:
                 continue
             style = ln.dominant()
-            if parts and parts[-1][1] == style:
+            # lines set alike are one piece, except after a bare chapter number
+            if parts and parts[-1][1] == style and not _NUMBERISH.match(norm(parts[-1][0])):
                 parts[-1] = (parts[-1][0] + " " + text, style)
             else:
                 parts.append((text, style))
@@ -221,6 +259,10 @@ def title_from_opener(blocks: list[M.Block]) -> tuple[str, str]:
             number = bare if bare.isdigit() else str(_WORD_NUM[bare.lower()])
             continue
         pieces.append(text)
+    return number, pieces
+
+
+def _compose_title(number: str, pieces: list[str]) -> str:
     title = ""
     for i, piece in enumerate(pieces):
         if i == 0:
@@ -232,7 +274,7 @@ def title_from_opener(blocks: list[M.Block]) -> tuple[str, str]:
     title = re.sub(r"\s+([”’:;,.!?])", r"\1", title)
     if number:
         title = f"{number}. {title}" if title else f"Chapter {number}"
-    return number, title
+    return title
 
 
 # ---- section starts --------------------------------------------------------
@@ -269,9 +311,10 @@ def _contents_pages(ing: Ingested) -> list[int]:
             for ln in b.lines:
                 if _RE_CONTENTS.match(ln.text.strip()):
                     pages = [pg.index]
-                    # a second Contents page continues without a heading
-                    nxt = ing.pages[pg.index + 1] if pg.index + 1 < len(ing.pages) else None
-                    if nxt and nxt.blocks and _looks_like_contents(nxt):
+                    # later Contents pages continue without a heading
+                    for nxt in ing.pages[pg.index + 1 : pg.index + 6]:
+                        if not (nxt.blocks and _looks_like_contents(nxt)):
+                            break
                         pages.append(nxt.index)
                     return pages
     return []
@@ -281,8 +324,22 @@ def _looks_like_contents(pg) -> bool:
     lines = [ln for b in pg.blocks for ln in b.lines]
     if len(lines) < 4:
         return False
+    # An entry can run to three lines: a title that wraps, with the page
+    # number on its last line, and the chapter's authors beneath.
     with_num = sum(1 for ln in lines if _PAGE_TOKEN.search(ln.text.strip()))
-    return with_num >= 0.5 * len(lines)
+    return with_num >= max(3, 0.3 * len(lines))
+
+
+def _solo_lines(ing: Ingested, cpages: list[int]) -> set[str]:
+    """Contents lines that carry no page number, normalised."""
+    out: set[str] = set()
+    for cp in cpages:
+        for b in ing.pages[cp].blocks:
+            for ln in b.lines:
+                text = ln.text.replace(chr(0xAD), "").strip()
+                if text and not _PAGE_TOKEN.search(text):
+                    out.add(norm(text))
+    return out
 
 
 def _starts_from_contents(ing: Ingested, fur: Furniture, profile: PdfProfile, warn) -> list[_Start]:
@@ -314,6 +371,7 @@ def _starts_from_contents(ing: Ingested, fur: Furniture, profile: PdfProfile, wa
     contents_text = " ".join(
         ln.text for cp in cpages for b in ing.pages[cp].blocks for ln in b.lines
     )
+    solo = _solo_lines(ing, cpages)
     starts: list[_Start] = [_Start(cpages[0], "Contents", hint="contents")]
     for idx in sorted(targets):
         # An opener carries no running head. A number that lands on an
@@ -329,11 +387,11 @@ def _starts_from_contents(ing: Ingested, fur: Furniture, profile: PdfProfile, wa
                 continue
             idx = idx + near[0]
         blocks = opener_blocks(ing.pages[idx].blocks, profile, contents_text)
-        _, title = title_from_opener(blocks)
+        _, title, byline = title_and_byline(blocks, solo)
         if not title:
             title = clean_title(targets.get(idx, "")) or f"Section at page {labels[idx] or idx + 1}"
             warn(f"no display title on PDF page {idx + 1}; using Contents text {title!r}")
-        starts.append(_Start(idx, title))
+        starts.append(_Start(idx, title, byline=byline))
 
     # Part-title pages: nearly empty pages with no running head just before
     # an opener and not themselves listed.
@@ -350,6 +408,41 @@ def _starts_from_contents(ing: Ingested, fur: Furniture, profile: PdfProfile, wa
                 extra.append(_Start(p, _part_title(lines), hint=M.PART))
                 listed.add(p)
     return sorted(starts + extra, key=lambda s: s.page)
+
+
+def _starts_from_parts(
+    ing: Ingested, fur: Furniture, profile: PdfProfile, part_starts: list[int], warn
+) -> list[_Start]:
+    """Section starts for a book that arrived as a folder of parts.
+
+    Every part begins a section. The printed Contents page, when the parts
+    include one, adds the starts that fall inside a part and supplies the
+    text that titles are checked against.
+    """
+    cpages = _contents_pages(ing)
+    listed = _starts_from_contents(ing, fur, profile, warn) if cpages else []
+    contents_text = " ".join(
+        ln.text for cp in cpages for b in ing.pages[cp].blocks for ln in b.lines
+    )
+    solo = _solo_lines(ing, cpages)
+    taken = {s.page for s in listed}
+    starts = list(listed)
+    for k, page in enumerate(part_starts):
+        if page in taken or (cpages and page <= cpages[-1]):
+            continue  # listed already, or front matter ahead of the Contents page
+        blocks = opener_blocks(ing.pages[page].blocks, profile, contents_text)
+        _, title, byline = title_and_byline(blocks, solo)
+        hint = ""
+        if not title or (k == 0 and not cpages and not classify(title)):
+            # the first part of a book with no Contents page is its title pages
+            if k == 0:
+                title, hint = "Title Page", M.FRONT
+            else:
+                first = next((ln.text for b in ing.pages[page].blocks for ln in b.lines), "")
+                title = clean_title(first)[:80] or f"Part {k + 1}"
+                warn(f"no display title at the start of part {k + 1}; using {title!r}")
+        starts.append(_Start(page, title, hint=hint, byline=byline))
+    return sorted(starts, key=lambda s: s.page)
 
 
 def _part_title(lines: list[M.Line]) -> str:
@@ -381,7 +474,12 @@ def _has_cover(ing: Ingested, doc) -> bool:
 
 
 def build_structure(
-    ing: Ingested, fur: Furniture, profile: PdfProfile, doc, overrides: dict | None = None
+    ing: Ingested,
+    fur: Furniture,
+    profile: PdfProfile,
+    doc,
+    overrides: dict | None = None,
+    part_starts: list[int] | None = None,
 ) -> Structure:
     warnings: list[str] = []
     overrides = overrides or {}
@@ -396,6 +494,9 @@ def build_structure(
     else:
         starts = _starts_from_bookmarks(profile) if profile.has_bookmarks else []
         source = "bookmarks"
+        if not starts and part_starts and len(part_starts) > 1:
+            starts = _starts_from_parts(ing, fur, profile, part_starts, warnings.append)
+            source = "parts"
         if not starts:
             starts = _starts_from_contents(ing, fur, profile, warnings.append)
             source = "contents"
@@ -422,14 +523,19 @@ def build_structure(
         role = s.hint or classify(s.title)
         sections.append(
             M.Section(
-                title=s.title, role=role, start=s.page, end=max(end, s.page), title_from=source
+                title=s.title,
+                role=role,
+                start=s.page,
+                end=max(end, s.page),
+                title_from=source,
+                byline=s.byline,
             )
         )
 
     _resolve_roles(sections)
     opener_ids: set[str] = set()
     contents_text = ""
-    if source == "contents":
+    if source in ("contents", "parts"):
         contents_text = " ".join(
             ln.text for cp in _contents_pages(ing) for b in ing.pages[cp].blocks for ln in b.lines
         )
@@ -439,7 +545,7 @@ def build_structure(
             sec.number = chapter_number(sec.title)
         if sec.role in (M.COVER, "contents") or sec.title == "Title Page":
             continue
-        reference = contents_text if source == "contents" else sec.title
+        reference = contents_text if contents_text else sec.title
         for b in opener_blocks(ing.pages[sec.start].blocks, profile, reference):
             opener_ids.add(b.id)
     return Structure(sections=sections, source=source, warnings=warnings, opener_ids=opener_ids)

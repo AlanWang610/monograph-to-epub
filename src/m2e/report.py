@@ -110,6 +110,21 @@ class Report:
                 lines.append(
                     f"| {title} | {g['notes']} | {g['linked']} | {g['weak_links']} | {g['first_page'] + 1} |"
                 )
+        parts = self.stats.get("parts") or []
+        if parts:
+            lines += [
+                "",
+                "## Parts",
+                "",
+                "| Part | Starts at joined page | Pages | Dropped | Printed pages | Source |",
+                "| --- | ---: | ---: | ---: | --- | --- |",
+            ]
+            for part in parts:
+                name = str(part["file"]).replace("|", "\\|")
+                lines.append(
+                    f"| {name} | {part['first_page']} | {part['pages']} | {part['dropped']} "
+                    f"| {part['printed']} | {part['source']} |"
+                )
         simple = {
             k: v
             for k, v in self.stats.items()

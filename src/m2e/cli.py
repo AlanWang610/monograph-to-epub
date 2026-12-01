@@ -15,7 +15,7 @@ from m2e.probe import OutOfScopeError, format_profile, probe
 app = typer.Typer(
     add_completion=False,
     no_args_is_help=True,
-    help="Convert born-digital monograph PDFs into EPUB 3 for a Kobo.",
+    help="Convert monograph PDFs, or folders of PDF parts, into EPUB 3 for a Kobo.",
 )
 
 WorkOpt = Annotated[Path, typer.Option("--work", help="Folder for caches, builds and output.")]
@@ -50,14 +50,48 @@ def _main() -> None:
     _utf8_stdout()
 
 
+def _probe_folder(folder: Path, work: Path) -> None:
+    """Print how a folder of parts would be joined."""
+    from m2e.source import SMALL_GAP, load_book
+
+    book = load_book(folder, work, None, log=lambda *_: None)
+    typer.echo(f"folder          {folder.name}")
+    typer.echo(f"book key        {book.key[:16]}…")
+    typer.echo(f"parts           {len(book.parts)}, {len(book.page_map)} pages after joining")
+    typer.echo("")
+    typer.echo(f"{'part':<44} {'pages':>5} {'kept':>5}  {'printed':<12} source")
+    for p in book.parts:
+        kind = "scanned" if p.scanned else "born-digital"
+        typer.echo(
+            f"{p.path.name[-44:]:<44} {p.pages:>5} {len(p.keep):>5}  {p.printed_range():<12} {kind}"
+        )
+    for p in book.parts:
+        for i, why in p.dropped.items():
+            typer.echo(f"dropped         {p.path.name} page {i + 1}: {why}")
+    for w in book.warnings + book.overlaps:
+        typer.secho(f"warning         {w}", fg=typer.colors.YELLOW)
+    for g in book.gaps:
+        text = f"printed pages {g.label()} are not supplied (before {g.before})"
+        if g.titles:
+            text += ": " + "; ".join(g.titles[:4])
+        if g.size > SMALL_GAP:
+            typer.secho(f"MISSING?        {text}", fg=typer.colors.RED)
+        else:
+            typer.echo(f"small gap       {text}")
+
+
 @app.command("probe")
 def probe_cmd(
-    pdf: Annotated[Path, typer.Argument(exists=True, dir_okay=False, help="PDF to profile.")],
+    pdf: Annotated[Path, typer.Argument(exists=True, help="PDF or folder of parts to profile.")],
     as_json: Annotated[
         bool, typer.Option("--json", help="Print the full profile as JSON.")
     ] = False,
+    work: WorkOpt = Path("work"),
 ) -> None:
     """Profile a PDF: structure, note-marker encoding, text-layer quirks."""
+    if pdf.is_dir():
+        _probe_folder(pdf, work)
+        return
     profile = probe(pdf)
     if as_json:
         typer.echo(json.dumps(profile.to_dict(), ensure_ascii=False, indent=2))
@@ -81,7 +115,7 @@ def _convert_one(pdf: Path, opts) -> int:
     except OutOfScopeError as exc:
         typer.secho(f"OUT OF SCOPE  {pdf.name}: {exc}", fg=typer.colors.RED, err=True)
         return 2
-    except (MarkerError, PandocError, ValueError) as exc:
+    except (MarkerError, PandocError, ValueError, RuntimeError) as exc:
         typer.secho(f"ERROR  {pdf.name}: {exc}", fg=typer.colors.RED, err=True)
         return 3
     rep = result.report
@@ -110,7 +144,9 @@ def _convert_one(pdf: Path, opts) -> int:
 
 @app.command("convert")
 def convert_cmd(
-    pdf: Annotated[Path, typer.Argument(exists=True, dir_okay=False, help="PDF to convert.")],
+    pdf: Annotated[
+        Path, typer.Argument(exists=True, help="PDF, or folder of PDF parts, to convert.")
+    ],
     work: WorkOpt = Path("work"),
     books: BooksOpt = Path("books"),
     out: Annotated[
@@ -122,7 +158,7 @@ def convert_cmd(
     notes: NotesOpt = None,
     epubcheck: CheckOpt = True,
 ) -> None:
-    """Convert one PDF into an EPUB and a report."""
+    """Convert one book, a PDF or a folder of PDF parts, into an EPUB and a report."""
     from m2e.pipeline import Options
 
     opts = Options(
@@ -141,10 +177,15 @@ def batch_cmd(
     hide_page_numbers: HideOpt = False,
     epubcheck: CheckOpt = True,
 ) -> None:
-    """Convert every PDF in a folder. One failure does not stop the rest."""
-    from m2e.pipeline import Options
+    """Convert every book in a folder. One failure does not stop the rest.
 
-    pdfs = sorted(folder.glob("*.pdf"))
+    Each PDF in the folder is a book. Each subfolder that holds PDFs is one
+    book in parts.
+    """
+    from m2e.pipeline import Options
+    from m2e.source import is_book
+
+    pdfs = sorted(p for p in folder.iterdir() if is_book(p))
     if not pdfs:
         typer.secho(f"No PDFs in {folder}", fg=typer.colors.RED, err=True)
         raise typer.Exit(code=2)

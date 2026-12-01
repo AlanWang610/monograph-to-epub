@@ -22,6 +22,7 @@ _HREF = re.compile(r'<a\b[^>]*?\bhref="([^"]+)"')
 _NOTEREF = re.compile(r'<a class="noteref"[^>]*?\bid="([^"]+)"[^>]*?\bhref="#([^"]+)"')
 _NOTE = re.compile(r'<aside class="note" id="([^"]+)"(.*?)</aside>', re.S)
 _BACKLINK = re.compile(r'<a class="backlink" href="#([^"]+)"')
+_UNNUMBERED = re.compile(r"-u[0-9]+$")
 _SPINE_ITEM = re.compile(r'<itemref\b[^>]*?\bidref="([^"]+)"')
 _MANIFEST_ITEM = re.compile(r"<item\b[^>]*?>")
 
@@ -90,6 +91,8 @@ def finish_epub(epub: Path, expected_noterefs: int, expected_notes: int) -> Epub
             res.noterefs += len(refs)
             for nid, body in _NOTE.findall(text):
                 res.notes += 1
+                if _UNNUMBERED.search(nid):
+                    continue  # printed without a marker: nothing to link back to
                 back = _BACKLINK.search(body)
                 if not back or back.group(1) not in ids:
                     res.notes_without_backlink.append(f"{href}#{nid}")

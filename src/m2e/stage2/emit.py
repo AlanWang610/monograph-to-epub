@@ -114,6 +114,13 @@ class Emitter:
                 out.append(lead + core + trail)
         return "".join(out).strip()
 
+    def _figure_notes(self, fig: M.Para) -> list[str]:
+        """Links to the notes cited inside a table that is kept as an image."""
+        refs = [r for r in fig.runs if r.kind == M.R_NOTEREF]
+        if not refs:
+            return []
+        return [f'<p class="table-notes">{" ".join(self.runs_html([r]) for r in refs)}</p>', ""]
+
     # ---- blocks ---------------------------------------------------------
 
     def section_markdown(self, sec: M.Section, index: int) -> str:
@@ -126,6 +133,8 @@ class Emitter:
         # the title replaces the opener's display lines, which the coverage
         # check leaves out of the source count as well
         parts: list[str] = [f"# {md_escape(sec.title)} {{{' '.join(attrs)}}}", ""]
+        if sec.byline:
+            parts += [f'<p class="byline">{esc(sec.byline)}</p>', ""]
 
         paras = sec.paras
         i = 0
@@ -181,6 +190,7 @@ class Emitter:
                 if caption:
                     fig += f"<figcaption>{caption}</figcaption>"
                 parts += [fig + "</figure>", ""]
+                parts += self._figure_notes(p)
                 after_break = True
                 i += 1
             elif p.kind == M.P_CAPTION:
@@ -197,6 +207,7 @@ class Emitter:
                         f'<img src="images/{f.image}" alt="{alt}"/></figure>',
                         "",
                     ]
+                    parts += self._figure_notes(f)
                     i += 2
                 else:
                     parts += [f'<p class="caption">{self.runs_html(p.runs)}</p>', ""]
@@ -222,8 +233,10 @@ class Emitter:
                 label = esc(note.number)
                 if note.linked:
                     lead = f'<a class="backlink" href="#{rid}" role="doc-backlink">{label}.</a> '
-                else:
+                elif note.number.isdigit():
                     lead = f'<span class="backlink">{label}.</span> '
+                else:  # printed with a symbol, or with no marker at all
+                    lead = f'<span class="backlink">{label}</span> ' if label else ""
                 body = "</p>\n<p>".join(self.runs_html(p.runs) for p in note.paras)
                 notes_html.append(
                     f'<aside class="note" id="{note.id}" epub:type="footnote" role="doc-footnote"><p>{lead}{body}</p></aside>'

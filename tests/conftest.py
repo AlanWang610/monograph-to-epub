@@ -23,19 +23,25 @@ def fake_marker(monkeypatch):
     """Stand in for Stage 1: hand the pipeline a prepared block tree."""
 
     def install(marker_json: dict):
+        """``marker_json`` is one page tree, or a tree per file name for a book in parts."""
         from m2e import pipeline
         from m2e.marker_run import MarkerResult
 
-        def fake(pdf, sha256, work, mode="no_ocr", page_range=None, force=False, log=print):
+        def fake(pdf, sha256, work, mode="no_ocr", page_range=None, force=False, log=print, **_):
+            tree = marker_json if "children" in marker_json else marker_json[Path(pdf).name]
             cdir = Path(work) / "cache" / sha256[:16]
             cdir.mkdir(parents=True, exist_ok=True)
             path = cdir / "book.json"
-            path.write_text(json.dumps(marker_json), encoding="utf-8")
+            path.write_text(json.dumps(tree), encoding="utf-8")
             return MarkerResult(
                 cdir, path, cdir / "book_meta.json", {"mode": mode}, from_cache=True
             )
 
+        def fake_many(items, work, mode="no_ocr", force=False, log=print, **_):
+            return [fake(pdf, sha, work, mode) for pdf, sha in items]
+
         monkeypatch.setattr(pipeline, "run_marker", fake)
+        monkeypatch.setattr(pipeline, "run_marker_many", fake_many)
 
     return install
 
