@@ -173,7 +173,7 @@ The twelve sample books on 1 December 2026, none of them in this repository:
 | --- | ---: | --- |
 | Born-digital, one PDF, notes at the back | 4 | Every hard invariant passes; all 2,190 notes linked |
 | Born-digital, one PDF, notes at chapter ends | 2 | Every hard invariant passes; all 1,813 numbered notes linked |
-| Born-digital, 26 parts, notes at chapter ends | 1 | Every hard invariant passes; all 981 numbered notes linked; a missing part is reported |
+| Born-digital, 27 parts, notes at chapter ends | 1 | Every hard invariant passes; all 990 numbered notes linked |
 | Scanned, notes at the back | 2 | 394 of 394 and 242 of 243 notes linked |
 | Scanned, footnotes | 1 | 437 of 437 footnotes linked |
 | Scanned, no notes | 2 | One is poetry: 314 passages keep their line breaks |

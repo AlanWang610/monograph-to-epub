@@ -183,15 +183,17 @@ the lines of a stanza and none inside prose, so 314 passages keep their lines.
 
 ## Books in parts
 
-One sample: 26 born-digital PDFs from a publisher's platform, one per
-chapter.
+One sample: 27 born-digital PDFs from a publisher's platform, one per
+chapter. It first arrived without its Introduction, which was flagged as a
+missing part and named from the Contents page. With that part added, the
+book converts with nothing flagged.
 
 | Finding | Handling |
 | --- | --- |
 | No cover sheets and no download stamps on this platform | Both are handled, and tested on synthetic parts only |
 | The printed page numbers jump by two between some chapters: part-title pages are not supplied | A gap of one or two pages is noted. A larger one is flagged as a possibly missing part, named from the Contents page |
 | The crop box of every page reaches outside its media box. Marker measures from the crop box, PyMuPDF from the part of it on the media, so every block sat 24 points off its text | Marker's coordinates are realigned in ingest when the two page sizes differ |
-| Loading the models once per part would cost five minutes for 26 parts | All parts not yet cached go through one Marker run; each result is still cached under its own PDF's hash |
+| Loading the models once per part would cost five minutes for 27 parts | All parts not yet cached go through one Marker run; each result is still cached under its own PDF's hash |
 | Chapter openers carry the chapter's authors under its title | The byline is split from the title when it is a line of names that stands alone in the Contents |
 | Notes are printed at the end of each chapter, and marked by bare digits | Lifted out of the body and linked like back-of-book notes |
 | A note is cited inside a passage that Marker labels a table, which is kept as an image | Such notes are linked from a line under the image |
