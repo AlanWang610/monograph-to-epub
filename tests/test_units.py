@@ -219,3 +219,84 @@ def test_born_digital_pdf_is_in_scope(endnote_pdf):
     assert not profile.is_scanned
     assert len(profile.bookmarks) == 3
     profile.check_in_scope()
+
+
+# ---- fonts with coded names ---------------------------------------------------
+
+
+def test_font_family_of_a_coded_name_with_a_glyph_part():
+    # "+20" names a part of the same font; a subset tag is six capitals
+    assert family("AdvOT9f8e7d6c+20") == family("AdvOT9f8e7d6c")
+    assert family("ABCDEF+AdvOT9f8e7d6c+fb") == family("AdvOT9f8e7d6c")
+
+
+def test_style_read_from_a_coded_font_name():
+    def span(font: str) -> M.Span:
+        return M.Span("word", font, 10.0, 0, (0, 0, 10, 10), 8.0)
+
+    assert span("AdvOT1a2b3c4d.I").italic and not span("AdvOT1a2b3c4d.I").bold
+    assert span("AdvOT1a2b3c4d.I+01").italic
+    assert span("AdvOT0a1b2c3d.B").bold and not span("AdvOT0a1b2c3d.B").italic
+    assert span("AdvOT1234abcd.BI").italic and span("AdvOT1234abcd.BI").bold
+    assert not span("AdvOT9f8e7d6c").italic and not span("AdvOT9f8e7d6c+20").bold
+
+
+def test_a_letter_from_a_fallback_font_takes_the_style_of_its_word():
+    from m2e.stage2.paragraphs import line_runs
+
+    def span(text: str, font: str, x: float) -> M.Span:
+        return M.Span(text, font, 10.0, 0, (x, 0, x + 10, 10), 8.0)
+
+    line = M.Line(
+        page=0,
+        bbox=(0, 0, 60, 10),
+        spans=[
+            span("Caf", "AdvOT1a2b3c4d.I", 0),
+            span("é", "NotoSans", 10),
+            span(", 12. Sh", "AdvOT9f8e7d6c", 20),
+            span("ō", "NotoSans", 30),
+            span("gun", "AdvOT9f8e7d6c", 40),
+        ],
+    )
+    assert [(r.text, r.italic) for r in line_runs(line)] == [
+        ("Caf", True),
+        ("é", True),  # joined to an italic word
+        (", 12. Sh", False),
+        ("ō", False),  # joined to upright letters on both sides
+        ("gun", False),
+    ]
+
+
+def test_a_space_after_a_raised_figure_is_not_raised():
+    from m2e.stage2.paragraphs import line_runs
+
+    line = M.Line(
+        page=0,
+        bbox=(0, 0, 60, 10),
+        spans=[
+            M.Span("claim.", "Body", 10.0, 0, (0, 0, 30, 10), 8.0),
+            M.Span("7", "Body", 6.0, 1, (30, 0, 34, 6), 4.0),
+            M.Span(" ", "Body", 6.0, 1, (34, 0, 36, 6), 4.0),
+            M.Span("Next", "Body", 10.0, 0, (36, 0, 60, 10), 8.0),
+        ],
+    )
+    runs = line_runs(line)
+    assert [(r.text, r.sup, r.cand) for r in runs] == [
+        ("claim.", False, 0),
+        ("7", True, 7),
+        (" ", False, 0),
+        ("Next", False, 0),
+    ]
+
+
+def test_neighbouring_italic_runs_in_a_heading_are_one_emphasis():
+    from m2e.stage2.emit import Emitter
+
+    runs = [
+        M.Run("A Title in Italics", italic=True),
+        M.Run("*", italic=True, sup=True),  # a note marked by an asterisk
+        M.Run(" and after", italic=False),
+    ]
+    md = Emitter(True).runs_md(runs)
+    # one emphasis that closes after the escaped asterisk, not two side by side
+    assert md == "*A Title in Italics" + chr(92) + "** and after"

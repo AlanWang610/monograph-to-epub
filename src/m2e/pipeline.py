@@ -35,8 +35,7 @@ from m2e.stage2.ingest import Ingested, ingest
 from m2e.stage2.notes import (
     NotesResult,
     detach_chapter_notes,
-    detach_page_footnotes,
-    is_footnote_style,
+    detach_footnotes,
     run_endnotes,
 )
 from m2e.stage2.ocrtext import NOMINAL_SIZE
@@ -278,11 +277,11 @@ def convert(path: Path, opts: Options, log=print) -> Result:
     if cfg.notes == "footnote" or (
         cfg.notes == "auto" and not chapter_groups and not has_notes_section
     ):
-        # Footnotes are found by the vision model's labels, so on scanned
-        # pages only. A born-digital footnote-style book is not handled yet.
-        if is_footnote_style(ing) or (cfg.notes == "footnote" and s1.ocr_pages):
-            chapter_groups = detach_page_footnotes(st.sections, ing, st, joiner)
-            footnotes = bool(chapter_groups)
+        # small type at the foot of the page where there is a text layer,
+        # the vision model's labels where there is not
+        found = detach_footnotes(st.sections, ing, st, joiner, forced=cfg.notes == "footnote")
+        if found:
+            chapter_groups, footnotes = found, True
     heading_levels = find_heading_styles(ing, st, profile)
     stats = AssemblyStats()
     swallowed: set[str] = set()
@@ -307,10 +306,6 @@ def convert(path: Path, opts: Options, log=print) -> Result:
             )
 
     notes = NotesResult()
-    if cfg.notes == "footnote" and not s1.ocr_pages:
-        raise ValueError(
-            "footnote-style notes are handled on scanned books only so far (scope.md, Phase 2)"
-        )
     if cfg.notes != "none":
         notes = run_endnotes(st.sections, ing, st, joiner, chapter_groups)
         if footnotes:
@@ -469,16 +464,16 @@ def _validate(
     marker_items += [f"notes group matched to no chapter: {u[:80]}" for u in notes.unmatched_groups]
     marker_items += [f"superscript numbers but no notes: {s}" for s in notes.sections_without_notes]
     if notes.style == "none" and cfg.notes != "none":
-        # No notes section was found. If Marker saw footnote blocks on many
-        # pages this is a footnote-style book, which is not converted yet;
-        # passing it would leave the footnotes scattered through the text.
+        # No notes were found. If Marker saw footnote blocks on many pages
+        # this is a footnote-style book whose footnotes were not recognised;
+        # passing it would leave them scattered through the text.
         foot_pages = sum(
             1 for pg in ing.pages if any(b.marker_type == "Footnote" for b in pg.blocks)
         )
         if foot_pages >= max(5, 0.1 * len(ing.pages)):
             marker_items.append(
-                f"footnote blocks on {foot_pages} pages and no notes section: "
-                "a footnote-style book, not supported yet"
+                f"footnote blocks on {foot_pages} pages, but no numbered footnotes "
+                "could be made out at the foot of the pages"
             )
     report.add(
         "Marker set equals note set in each chapter",

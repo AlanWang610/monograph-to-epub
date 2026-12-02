@@ -11,6 +11,7 @@ Two layers:
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass, field
 
 BBox = tuple[float, float, float, float]
@@ -19,6 +20,16 @@ BBox = tuple[float, float, float, float]
 F_SUPER = 1
 F_ITALIC = 2
 F_BOLD = 16
+
+# Some typesetting systems give fonts coded names and mark the style only by
+# a suffix: "AdvOT1a2b3c4d.I" is an italic, ".B" a bold, and "+20" after
+# either is a part of the same font holding extra glyphs.
+_DOT_STYLE = re.compile(r"[.](BI|IB|I|B)(?:[+][0-9A-Fa-f]{2})?$")
+
+
+def _dot_style(font: str) -> str:
+    m = _DOT_STYLE.search(font)
+    return m.group(1) if m else ""
 
 
 @dataclass(slots=True)
@@ -40,11 +51,12 @@ class Span:
             bool(self.flags & F_ITALIC)
             or "Italic" in self.font
             or self.font.endswith(("-It", "Ital", "Obl"))
+            or "I" in _dot_style(self.font)
         )
 
     @property
     def bold(self) -> bool:
-        return bool(self.flags & F_BOLD)
+        return bool(self.flags & F_BOLD) or "B" in _dot_style(self.font)
 
     @property
     def smallcaps(self) -> bool:
@@ -227,6 +239,7 @@ class NoteGroup:
     notes: list[Note]
     page: int
     section: int = -1  # index of the body section this group belongs to
+    on_page: bool = False  # footnotes: each note is printed on the page that cites it
 
 
 # Section roles

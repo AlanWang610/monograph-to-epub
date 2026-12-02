@@ -17,6 +17,8 @@ LEFT, RIGHT = 54.0, 378.0
 TOP = 72.0
 HEAD_Y = 40.0
 BODY, SMALL = 10.0, 9.0
+FOOT = 8.0  # footnote type
+FOOT_BOTTOM = 590.0  # baseline of the last line of a full page
 LEADING = 1.3
 
 _MARK = re.compile(r"\^(\d+)\^")
@@ -173,6 +175,42 @@ class SynthBook:
 
     def space(self, pts: float = 10.0) -> None:
         self.y += pts
+
+    def foot_area(
+        self,
+        rows: list[str | list[str]],
+        size: float = FOOT,
+        hang: float = 9.0,
+        btype: str = "Footnote",
+    ) -> None:
+        """The footnotes of a page: one block that ends at the foot of the text.
+
+        Each row is one printed line. A line that opens a note starts with
+        its raised number, ``^3^``, at the margin; the lines after it hang.
+        A row given as a list holds several short notes set side by side.
+        A row that starts with "> " opens a new paragraph inside a note.
+        """
+        self.y = FOOT_BOTTOM - size * LEADING * (len(rows) - 1)
+        y0 = self.y - size
+        x1 = LEFT
+        flat: list[str] = []
+        for row in rows:
+            pieces = row if isinstance(row, list) else [row]
+            x = LEFT if pieces[0].startswith(("^", "*")) else LEFT + hang
+            if pieces[0].startswith("> "):
+                pieces = [pieces[0][2:]]
+                x += 10.0
+            for piece in pieces:
+                x = self._draw_line(x, piece, "tiro", size) + 3 * size
+                flat.append(piece)
+            x1 = max(x1, x - 3 * size)
+            self.y += size * LEADING
+        self._record(
+            btype,
+            (LEFT, y0, max(x1, RIGHT), self.y - size * LEADING + 3),
+            f'<p block-type="{btype}">…</p>',
+            f"<p>{ocr_text(flat)}</p>",
+        )
 
     def stamp(self, text: str) -> None:
         """A line in the bottom margin, as a platform stamps each page it serves."""
@@ -489,4 +527,128 @@ def footnote_book() -> SynthBook:
 
     b.new_page(head="The Market Letters", folio=7)
     b.lines(filler(9, 12) + ["and here the chapter ends."], indent=0)
+    return b
+
+
+def digital_footnote_book() -> SynthBook:
+    """A born-digital book with footnotes, set as one publisher sets them.
+
+    Footnotes are small type at the foot of the page, each opening with a
+    raised number. The book has what makes them hard to lift out:
+
+    * three short notes set side by side on one line;
+    * a note that runs over to the foot of the next page, twice, once onto a
+      page that has no note of its own;
+    * a line inside a note that happens to begin with the next number;
+    * a quotation set in the same small type just above the footnotes;
+    * a note marked with an asterisk, not a number;
+    * a page whose footnotes Marker labelled as plain text;
+    * a note of two paragraphs.
+
+    Numbers start over with each chapter.
+    """
+    b = SynthBook()
+    b.new_page()
+    b.heading("A Born-Digital Book with Footnotes", size=20)
+    b.lines(["Test Author"], indent=0)
+
+    b.new_page()  # 1: chapter opener
+    b.bookmark("1. The Harbor Ledgers")
+    b.heading("1")
+    b.heading("The Harbor Ledgers")
+    b.lines(filler(6, 1) + ["and the first claim rests on the ledger.^1^"], indent=0)
+    b.lines(filler(4, 2) + ["a second^2^ and a third claim follow it.^3^"])
+    b.lines(filler(4, 3) + ["and a fourth claim needs a longer note.^4^"])
+    b.foot_area(
+        [
+            "* With thanks to the village archive for its patience.",
+            [
+                "^1^ Harbor ledger, folio three.",
+                "^2^ Ibid., folio nine.",
+                "^3^ Ibid., folio ten.",
+            ],
+            "^4^ A letter carried along the river, which the archive keeps in",
+            "5 volumes of later records, and which was counted among the",
+            "winter papers of the village, a claim that",
+        ]
+    )
+
+    b.new_page(head="The Harbor Ledgers", folio=2)  # 2
+    b.lines(filler(6, 4) + ["and the chapter makes a fifth claim.^5^"], indent=0)
+    b.lines(filler(5, 5) + ["and a sixth claim closes the chapter.^6^"])
+    b.space(8)
+    b.lines(
+        ["A quotation set in small type, which belongs to the", "chapter and is not a note."],
+        indent=0,
+        left=LEFT + 18,
+        size=FOOT,
+    )
+    b.foot_area(
+        [
+            "the next page completes.",
+            "^5^ Market record, early season.",
+            "^6^ Archive letter, gathered with the others.",
+        ],
+        btype="Text",  # Marker missed these
+    )
+
+    b.new_page()  # 3: chapter opener
+    b.bookmark("2. The Market Letters")
+    b.heading("2")
+    b.heading("The Market Letters")
+    b.lines(filler(6, 6) + ["which the first note of this chapter records.^1^"], indent=0)
+    b.lines(filler(5, 7) + ["and the chapter turns to its second source.^2^"])
+    b.foot_area(
+        [
+            "^1^ Market record, later season.",
+            "^2^ A note that begins at the foot of this page, runs on past it,",
+        ]
+    )
+
+    b.new_page(head="The Market Letters", folio=4)  # 4: no note starts here
+    b.lines(filler(9, 8) + ["and the page makes no claim of its own."], indent=0)
+    b.foot_area(["and ends on a page that has no note of its own."])
+
+    b.new_page(head="The Market Letters", folio=5)  # 5
+    b.lines(filler(9, 9) + ["and a last claim ends the chapter.^3^"], indent=0)
+    b.foot_area(
+        [
+            "^3^ The last record of the season, in a note that has",
+            "two paragraphs, the first of which ends here.",
+            "> The second paragraph of the note opens with an indent",
+            "and closes the book.",
+        ]
+    )
+    return b
+
+
+def per_page_footnote_book() -> SynthBook:
+    """One chapter whose footnote numbers start over on every page."""
+    b = SynthBook()
+    b.new_page()
+    b.heading("Footnotes Numbered by the Page", size=20)
+    b.lines(["Test Author"], indent=0)
+
+    b.new_page()
+    b.bookmark("1. The Harbor Ledgers")
+    b.heading("1")
+    b.heading("The Harbor Ledgers")
+    b.lines(filler(6, 1) + ["and the first claim rests on the ledger.^1^"], indent=0)
+    b.lines(filler(5, 2) + ["and a second claim follows it.^2^"])
+    b.foot_area(["^1^ Harbor ledger, folio three.", "^2^ The same ledger, folio nine."])
+
+    b.new_page(head="The Harbor Ledgers", folio=2)
+    b.lines(filler(8, 3) + ["and this page makes one claim.^1^"], indent=0)
+    b.foot_area(["^1^ Market record, early season."])
+
+    b.new_page(head="The Harbor Ledgers", folio=3)
+    b.lines(filler(6, 4) + ["and the last page makes a claim.^1^"], indent=0)
+    b.lines(filler(5, 5) + ["a second^2^ and then a third.^3^"])
+    b.foot_area(
+        [
+            "^1^ Archive letter, gathered with the others.",
+            "^2^ Winter record.",
+            "^3^ A letter counted among the later records.",
+        ]
+    )
     return b

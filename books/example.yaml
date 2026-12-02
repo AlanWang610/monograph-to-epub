@@ -45,6 +45,8 @@ language: en
 marker_mode: no_ocr
 
 # Notes. `auto` detects the style; `none` leaves superscripts unlinked.
+# `endnote` or `footnote` forces one. Forcing `footnote` is for a book whose
+# footnotes sit on only a page or two, too few to be found on their own.
 notes: auto
 
 # Printed page number = PDF page number - offset, when the folios are misread.

@@ -138,8 +138,9 @@ def family(font: str) -> str:
     ``SabonNextLTPro-Italic`` and ``SabonLTStd-Roman``; five leading letters
     are enough to tell text faces apart.
     """
-    f = font.split("+")[-1]
-    f = re.split(r"[-,]", f)[0]
+    f = re.sub(r"^[A-Z]{6}[+]", "", font)  # the subset tag
+    # "Name+20" is a part of font "Name" that holds extra glyphs
+    f = re.split(r"[-,+]", f)[0]
     return re.sub(r"[^A-Za-z]", "", f)[:5].lower()
 
 

@@ -159,13 +159,14 @@ def line_runs(ln: M.Line) -> list[M.Run]:
             bases[round(sp.baseline, 1)] += len(sp.text)
     base = bases.most_common(1)[0][0] if bases else (ln.spans[0].baseline if ln.spans else 0.0)
     runs: list[M.Run] = []
-    for sp in ln.spans:
+    styles = _span_styles(ln.spans)
+    for sp, (italic, bold) in zip(ln.spans, styles, strict=True):
         text = sp.text.replace("\t", " ")
         if not text:
             continue
         raised = sp.size <= 0.82 * dom and sp.baseline < base - 0.8
-        sup = sp.sup or raised
         core = text.strip()
+        sup = (sp.sup or raised) and bool(core)  # a space is never raised
         if sup and core and _DIGITS.fullmatch(core):
             lead = text[: len(text) - len(text.lstrip())]
             trail = text[len(text.rstrip()) :]
@@ -175,10 +176,33 @@ def line_runs(ln: M.Line) -> list[M.Run]:
             if trail:
                 runs.append(M.Run(trail))
         else:
-            runs.append(
-                M.Run(text, italic=sp.italic, bold=sp.bold, sup=sup, smallcaps=sp.smallcaps)
-            )
+            runs.append(M.Run(text, italic=italic, bold=bold, sup=sup, smallcaps=sp.smallcaps))
     return runs
+
+
+def _span_styles(spans: list[M.Span]) -> list[tuple[bool, bool]]:
+    """Italic and bold for each span of a line.
+
+    A letter the text font lacks is set from another font, which has no
+    italic of its own: the o with a macron in a romanised title. Such a
+    letter, standing inside a word, takes the style of the letters it is
+    joined to.
+    """
+    styles = [(sp.italic, sp.bold) for sp in spans]
+    for i, sp in enumerate(spans):
+        core = sp.text
+        if not (1 <= len(core) <= 2) or not core.isalpha() or core.isascii():
+            continue
+        fam = family(sp.font)
+        donors = []
+        if i and spans[i - 1].text[-1:].isalpha() and family(spans[i - 1].font) != fam:
+            donors.append(styles[i - 1])
+        if i + 1 < len(spans) and spans[i + 1].text[:1].isalpha():
+            if family(spans[i + 1].font) != fam:
+                donors.append((spans[i + 1].italic, spans[i + 1].bold))
+        if donors and all(d == donors[0] for d in donors):
+            styles[i] = (styles[i][0] or donors[0][0], styles[i][1] or donors[0][1])
+    return styles
 
 
 def swallowed_markers(block: M.Block) -> list[M.Run]:

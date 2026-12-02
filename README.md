@@ -76,7 +76,7 @@ not show the numbers.
 | --- | --- |
 | `--source digital\|scanned` | Force the source kind. The default is to detect it |
 | `--ocr local\|modal\|fast` | Where scanned pages are read. `local` is the default. `fast` is CPU OCR, which marks no superscripts and so cannot link notes |
-| `--notes endnote\|footnote\|none` | Force the note style. `footnote` works on scanned books only |
+| `--notes endnote\|footnote\|none` | Force the note style. With `footnote` a book is searched for footnotes even if only a page or two carry them |
 
 `uv run m2e ocr-server start` keeps the local model server running between
 commands; `stop` ends it.
@@ -105,12 +105,26 @@ commands; `stop` ends it.
      paragraphs split by a page break are rejoined, and a page marker is
      placed at every page boundary.
    - *notes*: the notes are parsed first, whether they sit at the back of the
-     book, at the end of each chapter, or, in a scanned book, at the foot of
-     each page. Each chapter is then searched in order for markers 1 to N.
+     book, at the end of each chapter, or at the foot of each page. Each
+     chapter is then searched in order for markers 1 to N.
    - *figures*: images, tables and charts are rendered from the page.
 3. **pandoc** packages the EPUB. Headings are Markdown; all other content is
    raw HTML, so pandoc cannot change a word. A page list is added afterwards
    and **EPUBCheck** validates the file.
+
+Footnotes are lifted out of the page and placed at the end of their chapter,
+like every other note. On a born-digital page they are the small type that
+closes the page: set smaller than the body, after a space, each opening with
+the next number.
+
+- Short notes that the publisher set side by side on one line are cut apart
+  at their raised numbers.
+- A note that runs over to the foot of the next page is joined to its start,
+  and a note of several paragraphs keeps them.
+- Small type that is not a note, such as a quotation or a table's source
+  line, stays in the chapter.
+- Where two figures in the text could be the marker of one note, the one on
+  the note's own page is linked and the other is reported.
 
 A scanned page has no font data and no line positions. Headings, captions,
 footnotes and running heads come from Marker's labels there, block quotations
@@ -164,24 +178,29 @@ gitignored. Tests run on synthetic PDFs whose text was written for them.
 | --- | --- |
 | 0. Spike | Done twice: for born-digital books, and for scans. See the audit. |
 | 1. Endnote-style books, end to end | Done for born-digital books, scanned books and books in parts. Checks on the Kobo itself are still to do. |
-| 2. Footnote-style books | Done for scanned books, where the vision model labels the footnotes. Not done for born-digital books: no sample has been seen. Block quotations, paragraph repair and verse on scanned pages are in. |
+| 2. Footnote-style books | Done for born-digital books, where footnotes are found by type size and position, and for scanned books, where the vision model labels them. One sample of each has been seen. Block quotations, paragraph repair and verse on scanned pages are in. |
 | 3. Hardening | Batch command and override file are in. A note marked by a symbol is kept without a link. Index links are not built. |
 
-The twelve sample books on 1 December 2026, none of them in this repository:
+The thirteen sample books on 2 December 2026, none of them in this repository:
 
 | Kind | Books | Result |
 | --- | ---: | --- |
 | Born-digital, one PDF, notes at the back | 4 | Every hard invariant passes; all 2,190 notes linked |
 | Born-digital, one PDF, notes at chapter ends | 2 | Every hard invariant passes; all 1,813 numbered notes linked |
 | Born-digital, 27 parts, notes at chapter ends | 1 | Every hard invariant passes; all 990 numbered notes linked |
+| Born-digital, one PDF, footnotes | 1 | Every hard invariant passes; all 809 footnotes linked |
 | Scanned, notes at the back | 2 | 394 of 394 and 242 of 243 notes linked |
 | Scanned, footnotes | 1 | 437 of 437 footnotes linked |
 | Scanned, no notes | 2 | One is poetry: 314 passages keep their line breaks |
 
 Known limits today:
 
-- A born-digital footnote-style book is not converted. It fails the first hard
-  invariant instead of producing a wrong EPUB.
+- Born-digital footnotes have been tried on two publishers' layouts. Another
+  layout may defeat the search, and the book then fails a hard invariant
+  instead of producing a wrong EPUB.
+- A footnote marked by a symbol is lifted out and kept without a link.
+  Numbering that starts over on every page is covered by a synthetic test
+  only. A book with both footnotes and endnotes is not handled.
 - Verse keeps its line breaks on scanned pages only. In a born-digital book it
   is treated as a block quotation.
 - A scanned page has no font data, so headings and captions are whatever the

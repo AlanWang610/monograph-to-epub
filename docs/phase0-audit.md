@@ -203,14 +203,58 @@ notes. Their publisher sets figures in a font of their own, so a note line
 holding mostly page numbers looked like a heading set in another face. A
 line's style is now judged by its letters.
 
+## Born-digital footnotes: 2 December 2026
+
+One sample, `lu-the-making-of-japanese`: an open-access monograph of 332
+pages with 809 footnotes on 230 of them, numbered by chapter.
+
+| Finding | Handling |
+| --- | --- |
+| Marker labels footnote blocks on born-digital pages too, but missed them on 4 of the 230 pages | Type size and position decide. Footnotes are the run of small type that closes a page, found by walking up from the last line until the size changes or a space wider than the leading appears. Marker's label only settles a page whose small type carries no number |
+| About 150 notes share a printed line with another: short notes are set side by side | A line is cut before each raised number that follows a wide space |
+| Note numbers are raised figures that the text layer does not flag as superscript | A figure counts as raised when it is smaller than the line's type and sits above its baseline. Once four in five note starts are seen to be raised, only a raised number opens a note |
+| A note's first line hangs, by a depth that changes from page to page with the widest number | The depth is not relied on. Where numbers are not raised, the side of the margin a first line sits on is the test |
+| 9 notes run over to the foot of the next page | A line without a number at the head of the next page's footnotes continues the open note |
+| 3 notes hold a second paragraph | A note is split where a line is indented after a line that ends a sentence |
+| Tables and their source lines are set in the same small type | They sit above a wide space or inside a table image, so they stay in the chapter |
+| Fonts have coded names; an italic is marked only by a `.I` suffix, a bold by `.B` | The suffix is read as the style. Before this, the book had no italics at all |
+| Letters with a macron come from a second font that has no italic | Such a letter inside a word takes the style of the letters it is joined to |
+| A running head ends in a year range, and the page number is a line of its own beside it | A number standing alone outranks one read off the edge of a running head. 107 false page-number conflicts went away |
+| Every page carries a line with the DOI and a publisher's notice | Removed by the rule written for download stamps, its first test on a real file |
+
+Checked by hand against page images: three notes set side by side, and two
+notes that run over a page. The 809 footnotes found equal the 809 superscript
+figures that `m2e probe` counts in the text layer, a count made by other code.
+
+The two edited volumes already among the samples come from the same
+publisher and had lost their italics in the same way. They now carry about
+2,600 and 3,200 italic passages each, and no word of their text changed. One
+heading there, an italic title followed by an asterisk, showed that two
+italic runs side by side in a heading were written as `*a**b*`, which
+Markdown reads as bold; they are now written as one emphasis.
+
+A second open-access book from another publisher was converted as a check
+and is not kept with the samples: `hayes-the-chinese-in-papua`, an edited
+volume of 258 pages. Its footnotes are set differently: the number is in the
+same type as the note and followed by a tab, nothing hangs, and several
+chapters share one section, so the numbers start over inside it.
+
+| Finding | Handling |
+| --- | --- |
+| All 93 footnotes were found with no change to the rules | The sequence of numbers is enough where no number is raised and no line is indented |
+| One chapter prints the marker 10 twice and has one note 10 | The book fails the first hard invariant, which names the stray marker. A footnote is linked from the marker on its own page, where before it took the first of the two |
+| A line inside a note can begin with the next number: "kept in / 3 volumes" | A plain number does not open a note when the line before it runs to the margin without ending a sentence. Found by a synthetic test, not in this book |
+| Where each page closes on a one-line footnote, those lines share a height and stand clear of the text, as a running foot does | A line that Marker labels a footnote, or that opens with a raised figure, is never page furniture. Found by a synthetic test |
+| Its bookmarks put chapters one level below two "Section" entries | Not handled: each section becomes one file, with the notes of all its chapters at the end |
+
 ## Still open
 
 - Device checks on the Kobo stock reader: note jumps and back-links, block
   display of `aside` and `section`, CJK and Vietnamese glyphs, highlights and
   search.
 - The accuracy of OCR on CJK text is untested; no scanned book held any.
-- No born-digital footnote-style book and no symbol-marked book has been seen.
-  Footnotes are found by the vision model's labels, which a born-digital page
-  does not get.
+- Born-digital footnotes have been seen in one publisher's layout only. No
+  book with symbol-marked notes, with footnotes numbered by the page, or with
+  both footnotes and endnotes has been seen.
 - Character error rate on scanned pages has not been sampled by hand, and no
   note links have been checked by hand against the PDFs.

@@ -15,7 +15,15 @@ from dataclasses import dataclass, field
 
 from m2e import model as M
 from m2e.stage2.ingest import Ingested
-from m2e.stage2.paragraphs import Joiner, lines_to_runs, tidy
+from m2e.stage2.paragraphs import (
+    _CAPTION_LEAD,
+    _OPENS_LOWER,
+    _TERMINAL,
+    Joiner,
+    line_runs,
+    lines_to_runs,
+    tidy,
+)
 from m2e.stage2.structure import _WORD_NUM, Structure, family, norm
 
 _NOTE_START = re.compile(r"^\s*(\d{1,3})(?:\.\s*|\s+)(?=\S)")
@@ -413,20 +421,96 @@ def detach_chapter_notes(
     return found
 
 
-# ---- footnotes at the foot of each page, on scanned pages -------------------------
+# ---- footnotes at the foot of each page ---------------------------------------------
 
-
-# How far a footnote's number may run ahead of the one before it. A footnote
-# that the vision model labelled as body text leaves a hole in the sequence.
+# How far a footnote's number may run ahead of the one before it. On a
+# scanned page a footnote that the vision model labelled as body text leaves
+# a hole in the sequence. A text layer loses nothing, so there one missing
+# number is the most that is believed.
 FOOTNOTE_SKIP = 8
+FOOTNOTE_SKIP_DIGITAL = 2
+SMALLER = 0.7  # footnotes are set at least this many points below the body type
+SAME_SIZE = 0.6  # how far the lines of one footnote area may differ in size
+
+_SYMBOL_START = re.compile(r"^\s*([*†‡]{1,3})\s*(?=\S)")
+
+Row = tuple[M.Line, M.Block]
+
+
+def _letter_size(ln: M.Line) -> float:
+    style = _letter_style(ln)
+    return style[1] if style else ln.size
+
+
+def _raised_number(ln: M.Line) -> int:
+    """The number a line opens with, if it is set as a small raised figure."""
+    for r in line_runs(ln):
+        if r.kind == M.R_TEXT and not r.cand and not r.text.strip():
+            continue
+        return r.cand if r.sup else 0
+    return 0
 
 
 def _footnote_number(ln: M.Line) -> int:
     """The number a footnote opens with: "12. Text", "12 Text" or a raised 12."""
-    spans = [sp for sp in ln.spans if sp.text.strip()]
-    if spans and spans[0].sup and spans[0].text.strip().isdigit():
-        return int(spans[0].text.strip())
-    return _note_number(ln.text)
+    return _raised_number(ln) or _note_number(ln.text)
+
+
+def _text_baseline(ln: M.Line) -> float:
+    """Baseline of the line's main type, which a raised figure does not share."""
+    dom = ln.size
+    bases: Counter[float] = Counter()
+    for sp in ln.spans:
+        if abs(sp.size - dom) < 0.3:
+            bases[round(sp.baseline, 1)] += len(sp.text)
+    if bases:
+        return bases.most_common(1)[0][0]
+    return ln.spans[0].baseline if ln.spans else ln.y1
+
+
+def _side_by_side(ln: M.Line) -> list[M.Line]:
+    """Split a line that holds several short notes set next to one another.
+
+    Some publishers run short footnotes together on one line to save space:
+    "3 Ibid., 12.    4 Ibid., 15.". Each opens with its raised number after
+    a space much wider than a word space, and that is where the line is cut.
+    A piece that turns out not to open a note is simply read on as part of
+    the note before it.
+    """
+    if ln.ocr or len(ln.spans) < 3:
+        return [ln]
+    dom = ln.size or 1.0
+    base = _text_baseline(ln)
+    cuts: list[int] = []
+    right: float | None = None
+    for i, sp in enumerate(ln.spans):
+        core = sp.text.strip()
+        if not core:
+            continue
+        raised = sp.sup or (sp.size <= 0.82 * dom and sp.baseline < base - 0.8)
+        if (
+            right is not None
+            and raised
+            and core.isdigit()
+            and len(core) <= 3
+            and sp.bbox[0] - right >= 0.75 * dom
+        ):
+            cuts.append(i)
+        right = sp.bbox[2] if right is None else max(right, sp.bbox[2])
+    if not cuts:
+        return [ln]
+    parts: list[M.Line] = []
+    for a, b in zip([0, *cuts], [*cuts, len(ln.spans)], strict=True):
+        spans = ln.spans[a:b]
+        inked = [sp for sp in spans if sp.text.strip()] or spans
+        bbox = (
+            min(sp.bbox[0] for sp in inked),
+            min(sp.bbox[1] for sp in inked),
+            max(sp.bbox[2] for sp in inked),
+            max(sp.bbox[3] for sp in inked),
+        )
+        parts.append(M.Line(ln.page, bbox, spans, loose=ln.loose))
+    return parts
 
 
 def is_footnote_style(ing: Ingested) -> bool:
@@ -440,65 +524,380 @@ def is_footnote_style(ing: Ingested) -> bool:
     return with_notes >= max(5, 0.1 * len(ocr))
 
 
-def _footnote(lines: list[M.Line], number: int, joiner: Joiner) -> M.Note:
-    runs = tidy(lines_to_runs(lines, joiner))
-    if number and runs and runs[0].kind == M.R_TEXT:
-        if runs[0].cand == number or runs[0].text.strip() == str(number):
-            runs.pop(0)  # the number was set as a raised figure
-        else:
-            lead = _LEAD_NUMBER if _LEAD_NUMBER.match(runs[0].text) else _OCR_NUMBER
-            runs[0].text = lead.sub("", runs[0].text, count=1)
-    for r in runs:
-        r.cand = 0
-    para = M.Para(M.P_PARA, tidy(runs), page=lines[0].page)
-    return M.Note(number=str(number) if number else "", paras=[para], page=lines[0].page)
+def _foot_rows(
+    pg, st: Structure, body_size: float, note_size: float = 0.0
+) -> tuple[list[Row], int]:
+    """The small type that closes a page with a text layer: its footnotes.
 
+    Walks up from the last line while the type stays at the footnote size and
+    the lines stay set tight. A line in another size, or a space wider than
+    the leading, is where the body ends. Returns the lines found and how many
+    lines of the page stand above them.
 
-def detach_page_footnotes(
-    sections: list[M.Section], ing: Ingested, st: Structure, joiner: Joiner
-) -> dict[int, M.NoteGroup]:
-    """Lift footnotes out of the page flow of scanned pages, chapter by chapter.
-
-    A footnote starts at a paragraph that opens with the next number. A
-    paragraph without one continues the note before it, which is how a note
-    that runs over to the foot of the next page arrives. Numbers restart with
-    each chapter, so each chapter's footnotes form one group, linked exactly
-    as notes printed at the end of a chapter are.
+    ``note_size`` is the book's footnote size once it is known. Without it
+    the size is taken from the last line of the page.
     """
-    found: dict[int, M.NoteGroup] = {}
-    for si, sec in enumerate(sections):
-        if sec.role not in _BODY_ROLES:
-            continue
-        notes: list[M.Note] = []
-        cur: list[M.Line] = []
-        cur_num = 0
-        taken: set[str] = set()
-        for pno in range(sec.start, sec.end + 1):
-            pg = ing.pages[pno]
-            if not pg.ocr:
+    rows: list[Row] = [
+        (ln, b)
+        for b in pg.blocks
+        if b.id not in st.opener_ids and b.id not in st.note_ids
+        if b.kind not in (M.FIGURE, M.TABLE)
+        for ln in b.lines
+    ]
+    # by baseline, so that the pieces of a line cut in two stay in order
+    rows.sort(key=lambda row: (_text_baseline(row[0]), row[0].x0))
+    run: list[Row] = []
+    size = note_size
+    below: M.Line | None = None
+    for ln, b in reversed(rows):
+        s = _letter_size(ln)
+        if not size:
+            if s > body_size - SMALLER:
+                break
+            size = s
+        if abs(s - size) > SAME_SIZE or s > body_size - SMALLER:
+            break
+        if below is not None and below.y0 - ln.y1 > 0.6 * max(below.y1 - below.y0, 1.0):
+            break
+        run.append((ln, b))
+        below = ln
+    run.reverse()
+    # a caption under a figure may be set in the same small type
+    cut = 0
+    for i, (_, b) in enumerate(run):
+        if b.kind == M.CAPTION or _CAPTION_LEAD.match(b.lines[0].text.strip()):
+            cut = i + 1
+    run = run[cut:]
+    above = len(rows) - len(run)
+    if not note_size:
+        return run, above  # still looking for the size: leave the lines whole
+    out: list[Row] = []
+    for ln, b in run:
+        parts = _side_by_side(ln)
+        if len(parts) > 1:
+            at = next(k for k, own in enumerate(b.lines) if own is ln)
+            b.lines[at : at + 1] = parts
+        out.extend((part, b) for part in parts)
+    return out, above
+
+
+def _body_pages(sections: list[M.Section], ing: Ingested):
+    for sec in sections:
+        if sec.role in _BODY_ROLES:
+            for pno in range(sec.start, sec.end + 1):
+                yield ing.pages[pno]
+
+
+def footnote_size(
+    sections: list[M.Section], ing: Ingested, st: Structure, min_pages: int | None = None
+) -> tuple[float, float]:
+    """The body size and the footnote size of the pages that have a text layer.
+
+    The footnote size is 0.0 when too few pages close with small type that
+    opens with a number. One page in fifty is asked for, and three at least:
+    the search only runs in a book with no notes section, where a few such
+    pages are already telling.
+    """
+    pages = [pg for pg in _body_pages(sections, ing) if not pg.ocr and not pg.multi_column]
+    sizes: Counter[float] = Counter()
+    for pg in pages:
+        for b in pg.blocks:
+            if b.id in st.opener_ids or b.id in st.note_ids:
                 continue
-            for b in pg.blocks:
-                if b.kind != M.FOOTNOTE or not b.lines or b.id in st.opener_ids:
-                    continue
-                taken.add(b.id)
-                for ln in b.lines:
-                    n = _footnote_number(ln) or ocr_number(ln.text, cur_num + 1)
-                    starts = bool(n) and (
-                        cur_num < n <= cur_num + FOOTNOTE_SKIP  # the next note, or a few on
-                        or (n == 1 and cur_num >= 2)  # numbering starts over
-                    )
-                    if starts:
-                        if cur:
-                            notes.append(_footnote(cur, cur_num, joiner))
-                        cur, cur_num = [], n
-                    cur.append(ln)
+            for ln in b.lines:
+                sizes[round(_letter_size(ln), 1)] += len(ln.text)
+    if not sizes:
+        return 0.0, 0.0
+    body = sizes.most_common(1)[0][0]
+    found: Counter[float] = Counter()
+    for pg in pages:
+        rows, above = _foot_rows(pg, st, body)
+        if rows and above and any(_footnote_number(ln) for ln, _ in rows):
+            found[round(_letter_size(rows[-1][0]), 1)] += 1
+    if not found:
+        return body, 0.0
+    size, n = found.most_common(1)[0]
+    need = min_pages if min_pages is not None else max(3, 0.02 * len(pages))
+    return body, (size if n >= need else 0.0)
+
+
+@dataclass
+class _FootPage:
+    page: int
+    rows: list[Row]
+    ocr: bool
+
+
+def _foot_pages(
+    sec: M.Section, ing: Ingested, st: Structure, body: float, note: float, use_ocr: bool
+) -> list[_FootPage]:
+    """The footnote lines of each page of a section, page by page."""
+    out: list[_FootPage] = []
+    for pno in range(sec.start, sec.end + 1):
+        pg = ing.pages[pno]
+        if pg.ocr:
+            # no type sizes on a scanned page: the vision model's label decides
+            rows = [
+                (ln, b)
+                for b in pg.blocks
+                if b.kind == M.FOOTNOTE and b.id not in st.opener_ids
+                for ln in b.lines
+            ]
+            if use_ocr and rows:
+                out.append(_FootPage(pno, rows, True))
+        elif note and not pg.multi_column:
+            rows, _ = _foot_rows(pg, st, body, note)
+            if rows:
+                out.append(_FootPage(pno, rows, False))
+    return out
+
+
+def _in_sequence(n: int, seq: int, skip: int, new_page: bool) -> bool:
+    if seq < n <= seq + skip:
+        return True  # the next note, or a little further on
+    # numbering starts over: in a chapter the structure did not split off, or
+    # on every page
+    return n == 1 and (seq >= 2 or (seq == 1 and new_page))
+
+
+def _mid_sentence(prev: M.Line | None, ln: M.Line, right: float) -> bool:
+    """Does a number that opens a line belong to the sentence, not to a note?
+
+    "kept in / 5 volumes": the line before runs to the margin and does not
+    end a sentence, and the number is set like the words around it.
+    """
+    if prev is None or _raised_number(ln):
+        return False
+    full = prev.x1 >= right - 2 * max(prev.size, 6.0)
+    return full and not _TERMINAL.search(prev.text.rstrip())
+
+
+def _carries_over(cur: list[M.Line], ln: M.Line, block: M.Block, zone_has_notes: bool) -> bool:
+    """Does a line without a number belong to the note that is open?"""
+    last = cur[-1]
+    if ln.page == last.page:
+        return True
+    if ln.page != last.page + 1:
+        return False
+    # The head of the next page's footnotes: the rest of a note that ran
+    # over. Small type that stands alone at the foot of the next page needs
+    # more than its position to be believed.
+    if zone_has_notes or block.kind == M.FOOTNOTE:
+        return True
+    return not _TERMINAL.search(last.text.rstrip()) or bool(_OPENS_LOWER.match(ln.text))
+
+
+def _split_footnotes(pages: list[_FootPage], accept=None) -> list[tuple[int, list[M.Line]]]:
+    """Cut a section's footnote lines into notes: (number, lines) in order.
+
+    A note starts at a line that opens with the next number. A line without
+    one continues the note before it, which is how a note that runs over to
+    the foot of the next page arrives. A note that opens with * or a dagger,
+    or with nothing, has number 0.
+
+    ``accept`` is a further test of a line that opens with the right number,
+    for pages with a text layer.
+    """
+    out: list[tuple[int, list[M.Line]]] = []
+    cur: list[M.Line] = []
+    cur_num = 0
+    seq, seq_page = 0, -1
+
+    def close() -> None:
+        nonlocal cur
         if cur:
-            notes.append(_footnote(cur, cur_num, joiner))
-        if any(note.number for note in notes):
-            for note in notes:
-                note.group = si
-            found[si] = M.NoteGroup(title="Notes", notes=notes, page=notes[0].page, section=si)
-            st.note_ids |= taken  # only now do the blocks leave the body
+            out.append((cur_num, cur))
+        cur = []
+
+    for fp in pages:
+        skip = FOOTNOTE_SKIP if fp.ocr else FOOTNOTE_SKIP_DIGITAL
+        # first settle which lines open a note, so that the lines above the
+        # first of them are known to sit at the head of real footnotes
+        marks: list[int] = []
+        s, s_page = seq, seq_page
+        right = max((ln.x1 for ln, _ in fp.rows), default=0.0)
+        prev: M.Line | None = None
+        for ln, _ in fp.rows:
+            n = _footnote_number(ln) or (ocr_number(ln.text, s + 1) if fp.ocr else 0)
+            if fp.ocr:
+                # a paragraph as the vision model read it: the number decides
+                starts = bool(n) and _in_sequence(n, s, skip, False)
+            else:
+                starts = (
+                    bool(n)
+                    and _in_sequence(n, s, skip, fp.page != s_page)
+                    and (accept is None or accept(ln, n))
+                    and not _mid_sentence(prev, ln, right)
+                )
+            if starts:
+                marks.append(n)
+                s, s_page = n, fp.page
+            elif not fp.ocr and _SYMBOL_START.match(ln.text):
+                marks.append(-1)
+            else:
+                marks.append(0)
+            prev = ln
+        has_notes = any(marks)
+        for (ln, b), mark in zip(fp.rows, marks, strict=True):
+            if mark > 0:
+                close()
+                cur, cur_num = [ln], mark
+                seq, seq_page = mark, fp.page
+            elif mark < 0:
+                close()
+                cur, cur_num = [ln], 0
+            elif cur and (fp.ocr or _carries_over(cur, ln, b, has_notes)):
+                cur.append(ln)
+            elif fp.ocr or b.kind == M.FOOTNOTE:
+                close()
+                cur, cur_num = [ln], 0  # a note printed without a marker
+            # anything else is small type that is not a note: it stays in the body
+    close()
+    return out
+
+
+def _start_test(starts: list[M.Line], pages: list[_FootPage]):
+    """How this book sets the line that opens a footnote.
+
+    Learned from the lines that opened a note when only the numbers were
+    followed. Most books raise the number, and then only a raised number
+    opens a note. Otherwise a note's first line sits to one side of the
+    lines that follow it, indented or hanging, and the side is the test.
+    """
+    starts = [ln for ln in starts if not ln.ocr]
+    if len(starts) < 3:
+        return None
+    raised = sum(1 for ln in starts if _raised_number(ln))
+    if raised >= 0.8 * len(starts):
+        return lambda ln, n: _raised_number(ln) == n
+
+    cont_x: dict[int, float] = {}
+    by_parity: dict[int, Counter] = {0: Counter(), 1: Counter()}
+    for fp in pages:
+        if fp.ocr:
+            continue
+        xs = Counter(round(ln.x0) for ln, _ in fp.rows if not _footnote_number(ln))
+        if xs and xs.most_common(1)[0][1] >= 2:
+            cont_x[fp.page] = float(xs.most_common(1)[0][0])
+            by_parity[fp.page % 2][xs.most_common(1)[0][0]] += 1
+    for fp in pages:
+        if not fp.ocr and fp.page not in cont_x and by_parity[fp.page % 2]:
+            cont_x[fp.page] = float(by_parity[fp.page % 2].most_common(1)[0][0])
+    rel = sorted(ln.x0 - cont_x[ln.page] for ln in starts if ln.page in cont_x)
+    if not rel:
+        return None
+    median = rel[len(rel) // 2]
+    side = 1 if median >= 3 else -1 if median <= -3 else 0
+    if not side:
+        return None
+    return lambda ln, n: ln.page not in cont_x or side * (ln.x0 - cont_x[ln.page]) >= 2
+
+
+def _note_paragraphs(lines: list[M.Line]) -> list[list[M.Line]]:
+    """Split a footnote's lines where a new paragraph begins inside it.
+
+    A long note may hold more than one paragraph. The later ones open as any
+    paragraph does: indented from the lines around them, after a line that
+    ends a sentence.
+    """
+    if len(lines) < 4 or lines[0].ocr:
+        return [lines]
+    by_page: dict[int, list[M.Line]] = {}
+    for ln in lines[1:]:
+        by_page.setdefault(ln.page, []).append(ln)
+    margins: dict[int, float] = {}
+    for pno, rest in by_page.items():
+        x, count = Counter(round(ln.x0) for ln in rest).most_common(1)[0]
+        if count >= 2:
+            margins[pno] = float(x)
+    groups: list[list[M.Line]] = [[lines[0]]]
+    for prev, ln in zip(lines, lines[1:], strict=False):
+        margin = margins.get(ln.page)
+        em = max(ln.size, 6.0)
+        opens = (
+            margin is not None
+            and 0.5 * em <= ln.x0 - margin <= 3 * em
+            and abs(_text_baseline(ln) - _text_baseline(prev)) > 2  # not a piece of one line
+            and bool(_TERMINAL.search(prev.text.rstrip()))
+        )
+        if opens:
+            groups.append([ln])
+        else:
+            groups[-1].append(ln)
+    return groups
+
+
+def _footnote(lines: list[M.Line], number: int, joiner: Joiner) -> M.Note:
+    paras: list[M.Para] = []
+    for k, group in enumerate(_note_paragraphs(lines)):
+        runs = tidy(lines_to_runs(group, joiner))
+        if k == 0 and number and runs and runs[0].kind == M.R_TEXT:
+            if runs[0].cand == number or runs[0].text.strip() == str(number):
+                runs.pop(0)  # the number was set as a raised figure
+            else:
+                lead = _LEAD_NUMBER if _LEAD_NUMBER.match(runs[0].text) else _OCR_NUMBER
+                runs[0].text = lead.sub("", runs[0].text, count=1)
+        for r in runs:
+            r.cand = 0
+        paras.append(M.Para(M.P_PARA, tidy(runs), page=group[0].page))
+    return M.Note(number=str(number) if number else "", paras=paras, page=lines[0].page)
+
+
+def detach_footnotes(
+    sections: list[M.Section], ing: Ingested, st: Structure, joiner: Joiner, forced: bool = False
+) -> dict[int, M.NoteGroup]:
+    """Lift footnotes out of the page flow, chapter by chapter.
+
+    On a page with a text layer the footnotes are the small type that closes
+    the page. On a scanned page they are the blocks the vision model labelled
+    as footnotes. Numbers restart with each chapter, so each chapter's
+    footnotes form one group, linked exactly as notes printed at the end of
+    a chapter are.
+
+    ``forced`` is set when the note style was given by hand: the book is
+    then searched however few of its pages look the part.
+    """
+    use_ocr = is_footnote_style(ing) or (forced and any(pg.ocr for pg in ing.pages))
+    body, note_size = footnote_size(sections, ing, st, min_pages=1 if forced else None)
+    if not use_ocr and not note_size:
+        return {}
+    per_section = {
+        si: _foot_pages(sec, ing, st, body, note_size, use_ocr)
+        for si, sec in enumerate(sections)
+        if sec.role in _BODY_ROLES
+    }
+    starts = [
+        lines[0] for pages in per_section.values() for n, lines in _split_footnotes(pages) if n
+    ]
+    accept = _start_test(starts, [fp for pages in per_section.values() for fp in pages])
+
+    found: dict[int, M.NoteGroup] = {}
+    for si, pages in per_section.items():
+        pieces = _split_footnotes(pages, accept)
+        notes = [
+            _footnote(lines, n, joiner) if n else _unnumbered_note(lines, joiner)
+            for n, lines in pieces
+        ]
+        if not any(note.number for note in notes):
+            continue
+        for item in notes:
+            item.group = si
+        found[si] = M.NoteGroup(
+            title="Notes", notes=notes, page=notes[0].page, section=si, on_page=True
+        )
+
+        # only now do the lines leave the body
+        taken = {id(ln) for _, lines in pieces for ln in lines}
+        seen: set[str] = set()
+        for fp in pages:
+            for _, b in fp.rows:
+                if b.id in seen:
+                    continue
+                seen.add(b.id)
+                if fp.ocr or all(id(ln) in taken for ln in b.lines):
+                    st.note_ids.add(b.id)
+                elif any(id(ln) in taken for ln in b.lines):
+                    st.note_ids.add(_carve(ing.pages[b.page], b, taken, "f").id)
     return found
 
 
@@ -610,12 +1009,13 @@ def _inline_candidates(sec: M.Section, max_n: int) -> list[_Cand]:
     return out
 
 
-def _best_chain(cands: list[_Cand], max_n: int) -> list[_Cand]:
+def _best_chain(cands: list[_Cand], max_n: int, bonus=None) -> list[_Cand]:
     """Longest run of candidates whose values strictly increase.
 
     The true markers of a chapter read 1, 2, 3 … in order, so they form the
     longest increasing chain; stray numbers cannot beat it. Superscripts
-    outweigh bare digits when both could fill a slot.
+    outweigh bare digits when both could fill a slot. ``bonus`` adds a
+    further preference between candidates for one slot.
     """
     items = [c for c in cands if 1 <= c.value <= max_n]
     items.sort(key=lambda c: (c.para, c.run, c.start))
@@ -627,7 +1027,7 @@ def _best_chain(cands: list[_Cand], max_n: int) -> list[_Cand]:
     # best chain ending at value v so far: keep the top score per value
     top: dict[int, tuple[float, int]] = {}
     for i, c in enumerate(items):
-        w = 1.0 + 0.01 * c.strength
+        w = 1.0 + 0.01 * c.strength + (bonus(c) if bonus else 0.0)
         score, prev = w, -1
         for v, (s, j) in top.items():
             if v < c.value and s + w > score:
@@ -656,6 +1056,37 @@ def _numbering_runs(notes: list[M.Note]) -> list[list[M.Note]]:
         runs[-1].append(note)
         prev = n
     return runs
+
+
+def _page_bonus(sec: M.Section, notes: list[M.Note]):
+    """A preference for the marker printed on its footnote's page.
+
+    A footnote starts at the foot of the page that cites it, or of the next
+    page when there was no room left. Where two figures could be the marker
+    of one note, as when a book prints a number twice, the one on the note's
+    own page is the marker.
+    """
+    want = {int(n.number): n.page for n in notes}
+    at: dict[tuple[int, int], int] = {}
+    for pi, p in enumerate(sec.paras):
+        page = p.page
+        started = False
+        for ri, r in enumerate(p.runs):
+            if r.kind != M.R_PAGEBREAK:
+                started = True
+            elif started:
+                page += 1  # the page turned inside the paragraph
+            at[(pi, ri)] = page
+
+    def bonus(c: _Cand) -> float:
+        page, note_page = at.get((c.para, c.run)), want.get(c.value)
+        if page is None or note_page is None:
+            return 0.0
+        if page == note_page:
+            return 0.06
+        return 0.03 if page + 1 == note_page else 0.0
+
+    return bonus
 
 
 def link_section(sec: M.Section, sec_index: int, group: M.NoteGroup) -> GroupReport:
@@ -699,11 +1130,12 @@ def link_section(sec: M.Section, sec_index: int, group: M.NoteGroup) -> GroupRep
         def later(c: _Cand, floor=floor) -> bool:
             return (c.para, c.run) > floor
 
+        near = _page_bonus(sec, notes) if group.on_page else None
         cands = [c for c in _strong_candidates(sec) if later(c)]
-        chain = _best_chain(cands, max_n)
+        chain = _best_chain(cands, max_n, near)
         if len({c.value for c in chain}) < len(by_number):
             inline = [c for c in _inline_candidates(sec, max_n) if later(c)]
-            chain = _best_chain(cands + inline, max_n)
+            chain = _best_chain(cands + inline, max_n, near)
 
         # apply, from the back of each paragraph so offsets stay valid
         run_last: tuple[M.Run, int] | None = None

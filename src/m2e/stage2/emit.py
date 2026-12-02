@@ -98,20 +98,38 @@ class Emitter:
     def runs_md(self, runs: list[M.Run]) -> str:
         """Inline Markdown for a heading."""
         out: list[str] = []
+        text, italic = "", False
+
+        def flush() -> None:
+            # Neighbouring italic runs are written as one emphasis: two side
+            # by side would put "**" between them, which Markdown reads as
+            # the start of bold.
+            nonlocal text
+            if text:
+                t = md_escape(text)
+                lead = t[: len(t) - len(t.lstrip())]
+                trail = t[len(t.rstrip()) :]
+                core = t.strip()
+                if core and italic:
+                    core = f"*{core}*"
+                out.append(lead + core + trail)
+            text = ""
+
         for r in runs:
+            if r.kind == M.R_TEXT:
+                self.result.chars += sum(ch.isalnum() for ch in r.text)
+                if text and r.italic != italic:
+                    flush()
+                if not text:
+                    italic = r.italic
+                text += r.text
+                continue
+            flush()
             if r.kind == M.R_PAGEBREAK:
                 out.append(self._page_anchor(r.ref))
             elif r.kind == M.R_NOTEREF:
                 out.append(self.runs_html([r]))
-            elif r.kind == M.R_TEXT:
-                self.result.chars += sum(ch.isalnum() for ch in r.text)
-                t = md_escape(r.text)
-                lead = t[: len(t) - len(t.lstrip())]
-                trail = t[len(t.rstrip()) :]
-                core = t.strip()
-                if core and r.italic:
-                    core = f"*{core}*"
-                out.append(lead + core + trail)
+        flush()
         return "".join(out).strip()
 
     def _figure_notes(self, fig: M.Para) -> list[str]:

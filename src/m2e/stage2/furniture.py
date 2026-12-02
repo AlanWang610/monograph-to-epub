@@ -178,6 +178,15 @@ def detect_furniture(
             return None
         marker_share = sum(1 for ln in at if id(ln) in marked) / len(at)
         folio_share = sum(1 for ln in at if folio_of(ln.text)) / len(at)
+        # A footnote also opens with a number, and where each page closes on
+        # a one-line footnote those lines share a height and stand clear of
+        # the text, as a running foot does. Marker's label tells them apart,
+        # and so does a number set as a raised figure.
+        notes = sum(
+            1 for ln in at if line_block[id(ln)].kind == M.FOOTNOTE or _opens_raised(ln)
+        ) / len(at)
+        if notes >= 0.5:
+            return None
         if marker_share < 0.5 and folio_share >= 0.6:
             # A running head or foot stands clear of the text block. The last
             # line of a full page sits at the same height on every page too,
@@ -237,7 +246,9 @@ def detect_furniture(
                 continue
             doomed.add(id(ln))
             f = folio_of(ln.text)
-            if f and pg.index not in fur.folios:
+            # A number standing alone is the page number. One read off the
+            # edge of a running head may be a year in a title.
+            if f and (pg.index not in fur.folios or _is_bare_folio(ln.text)):
                 fur.folios[pg.index] = f
             # a page number alone, arabic or roman, is not a running head
             head = "" if _is_bare_folio(ln.text) else _strip_folio(ln.text)
@@ -263,6 +274,15 @@ def detect_furniture(
 
     _assign_labels(fur, profile, len(ing.pages), segments)
     return fur
+
+
+def _opens_raised(ln: M.Line) -> bool:
+    """The line opens with a small raised figure, as a footnote does."""
+    spans = [s for s in ln.spans if s.text.strip()]
+    if len(spans) < 2 or not spans[0].text.strip().isdigit():
+        return False
+    first, nxt = spans[0], spans[1]
+    return first.sup or (first.size <= 0.82 * nxt.size and first.baseline < nxt.baseline - 0.8)
 
 
 def _is_bare_folio(text: str) -> bool:
