@@ -81,6 +81,25 @@ def slugify(text: str, max_words: int = 6) -> str:
     return "-".join(words[:max_words]) or "book"
 
 
+_LIFE_DATES = re.compile(r",?\s*(?:b\.\s*)?[0-9]{4}\s*-\s*(?:[0-9]{4})?\s*$")
+
+
+_BRACED_NAME = re.compile(r"^(.+?)\{([^}]+)\}\(([0-9]{4}),\s*([^)]+)\)")
+_PLACEHOLDERS = frozenset(
+    {"sometitle", "someauthor", "untitled", "unknown", "title", "author", "none", "null"}
+)
+
+
+def tidy_author(name: str) -> str:
+    """A name as a library catalogue writes it, "Last, First, 1950-", in reading order."""
+    name = _LIFE_DATES.sub("", name.strip()).strip(" ,")
+    if name.count(",") == 1:
+        last, first = (x.strip() for x in name.split(","))
+        if first and last:
+            name = f"{first} {last}"
+    return name
+
+
 def find_override(books_dir: Path, sha256: str | list[str], name: str = "") -> tuple[dict, str]:
     """The override file for a book.
 
@@ -111,12 +130,7 @@ def _from_filename(name: str) -> dict[str, str]:
         parts = [p.strip() for p in stem.split(" -- ")]
         out["title"] = parts[0].replace(" _ ", ": ").replace("_ ", ": ")
         if len(parts) > 1:
-            author = parts[1]
-            if "," in author:
-                last, _, first = author.partition(",")
-                first = re.sub(r",?\s*\d{4}-?(\d{4})?", "", first).strip()
-                author = f"{first} {last}".strip()
-            out["author"] = author
+            out["author"] = tidy_author(parts[1])
         for p in parts[2:]:
             m = re.search(r"isbn13\s+(\d{13})", p)
             if m:
@@ -135,6 +149,10 @@ def _from_filename(name: str) -> dict[str, str]:
             out["date"], out["publisher"] = m.group(1), m.group(2).strip()
             title = title[: m.start()].strip()
         out["title"] = title.replace("_ ", ": ")
+    elif braced := _BRACED_NAME.match(stem):  # "Title{Author}(Year, Publisher){id} source"
+        out["title"] = re.sub(r"\s*_\s*", ": ", braced.group(1).strip())
+        out["author"] = braced.group(2).strip()
+        out["date"], out["publisher"] = braced.group(3), braced.group(4).strip()
     else:
         out["title"] = re.sub(r"[_]+", " ", stem)
     return {k: v for k, v in out.items() if v}
@@ -191,11 +209,14 @@ def build_config(
         cfg.language = "en"
 
     # 2. PDF metadata
-    meta = profile.metadata
+    # a converter's placeholder is not metadata
+    meta = {
+        k: v for k, v in profile.metadata.items() if str(v).strip().lower() not in _PLACEHOLDERS
+    }
     take("title", (meta.get("title") or "").strip(), "pdf-metadata")
     author = (meta.get("author") or "").strip()
     if author and not cfg.authors:
-        cfg.authors = [a.strip() for a in re.split(r";| and |&", author) if a.strip()]
+        cfg.authors = [tidy_author(a) for a in re.split(r";| and |&", author) if tidy_author(a)]
         cfg.source["authors"] = "pdf-metadata"
 
     # 3. copyright page

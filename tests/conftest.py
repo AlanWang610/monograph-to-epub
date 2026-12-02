@@ -40,8 +40,25 @@ def fake_marker(monkeypatch):
         def fake_many(items, work, mode="no_ocr", force=False, log=print, **_):
             return [fake(pdf, sha, work, mode) for pdf, sha in items]
 
+        def fake_chunked(pdf, sha256, pages, work, mode="vllm", **_):
+            return fake(pdf, sha256, work, mode).load(), True
+
+        class NoServer:
+            """Tests never start a model server."""
+
+            def __init__(self, *args, **kwargs):
+                pass
+
+            def get(self):
+                raise AssertionError("a test tried to start the OCR model server")
+
+            def close(self):
+                pass
+
         monkeypatch.setattr(pipeline, "run_marker", fake)
         monkeypatch.setattr(pipeline, "run_marker_many", fake_many)
+        monkeypatch.setattr(pipeline, "run_marker_chunked", fake_chunked)
+        monkeypatch.setattr(pipeline, "OcrSession", NoServer)
 
     return install
 

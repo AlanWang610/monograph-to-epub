@@ -228,13 +228,19 @@ def detect_furniture(
                 is_fur = True
             elif outside and (id(ln) in marked or _is_bare_folio(ln.text)):
                 is_fur = True
+            elif pg.ocr and id(ln) in marked:
+                # A scanned page has too few lines to measure its text block,
+                # and the vision model reads the whole page when it labels a
+                # running head, so its label is taken as it stands.
+                is_fur = True
             if not is_fur:
                 continue
             doomed.add(id(ln))
             f = folio_of(ln.text)
             if f and pg.index not in fur.folios:
                 fur.folios[pg.index] = f
-            head = _strip_folio(ln.text)
+            # a page number alone, arabic or roman, is not a running head
+            head = "" if _is_bare_folio(ln.text) else _strip_folio(ln.text)
             if head and pg.index not in fur.running_heads:
                 fur.running_heads[pg.index] = head
         if not doomed:
@@ -263,7 +269,8 @@ def _is_bare_folio(text: str) -> bool:
     t = text.strip()
     if re.fullmatch(r"\d{1,4}", t):
         return True
-    return bool(_ROMAN.match(t)) and t.islower() and roman_to_int(t) is not None
+    # all in one case: "xiv", or "I" where OCR misread a 1
+    return bool(_ROMAN.match(t)) and (t.islower() or t.isupper()) and roman_to_int(t) is not None
 
 
 def _strip_folio(text: str) -> str:
@@ -311,6 +318,45 @@ def _assign_labels(
         for pno, (kind, val) in fur.folios.items():
             if kind == "arabic" and fur.labels[pno].isdigit() and int(fur.labels[pno]) != val:
                 fur.label_conflicts += 1
+        # An opener prints no number, and a labelling service leaves it
+        # blank. It is the page before the next numbered one, so count back,
+        # stopping short of a number the pages before it already use.
+        before = 0
+        i = 0
+        while i < n:
+            if fur.labels[i].isdigit():
+                before = int(fur.labels[i])
+                i += 1
+                continue
+            j = i
+            while j < n and not fur.labels[j]:
+                j += 1
+            if j < n and fur.labels[j].isdigit():
+                value = int(fur.labels[j])
+                # numbering that starts over begins a new book: back to page 1
+                floor = before if value > before else 0
+                for k in range(j - 1, i - 1, -1):
+                    value -= 1
+                    if value < 1 or value <= floor:
+                        break
+                    fur.labels[k] = str(value)
+                    fur.filled_labels += 1
+            i = max(j, i + 1)
+        # Labels made by a scanning service often start at page 1 and leave
+        # the roman-numbered front matter blank. Its folios fill the gap.
+        first_arabic = next((i for i, x in enumerate(fur.labels) if x.isdigit()), n)
+        roman = {
+            p: v
+            for p, (k, v) in fur.folios.items()
+            if k == "roman" and p < first_arabic and not fur.labels[p]
+        }
+        if len(roman) >= 2:
+            offset, count = Counter(p - v for p, v in roman.items()).most_common(1)[0]
+            if count >= 2:
+                for p in range(first_arabic):
+                    if not fur.labels[p] and p - offset >= 1:
+                        fur.labels[p] = int_to_roman(p - offset)
+                        fur.filled_labels += p not in roman
         return
 
     if segments and len(segments) > 1:

@@ -238,6 +238,10 @@ def title_from_opener(blocks: list[M.Block]) -> tuple[str, str]:
     return number, _compose_title(number, pieces)
 
 
+# a chapter number and its title on one line: "2 The Market Letters"
+_LEADING_NUMBER = re.compile(r"^([0-9]{1,2})[.\s]\s*([A-Z“‘\"'].{2,})$")
+
+
 def _opener_pieces(blocks: list[M.Block]) -> tuple[str, list[str]]:
     parts: list[tuple[str, tuple]] = []
     for b in blocks:
@@ -254,6 +258,9 @@ def _opener_pieces(blocks: list[M.Block]) -> tuple[str, list[str]]:
     number = ""
     pieces: list[str] = []
     for text, _ in parts:
+        lead = _LEADING_NUMBER.match(text)
+        if not number and not pieces and lead:
+            number, text = str(int(lead.group(1))), lead.group(2)
         bare = re.sub(r"^chapter\s+", "", text, flags=re.I).strip(" .")
         if not number and (bare.isdigit() or bare.lower() in _WORD_NUM) and len(text) < 20:
             number = bare if bare.isdigit() else str(_WORD_NUM[bare.lower()])
@@ -267,8 +274,8 @@ def _compose_title(number: str, pieces: list[str]) -> str:
     for i, piece in enumerate(pieces):
         if i == 0:
             title = piece
-        elif title.endswith((":", "?", "!", "—")):
-            title += " " + piece
+        elif title.endswith((":", "?", "!", "—", ",")) or piece[:1].islower():
+            title += " " + piece  # the same phrase, carried over a line
         else:
             title += ": " + piece
     title = re.sub(r"\s+([”’:;,.!?])", r"\1", title)
@@ -305,19 +312,37 @@ def _starts_from_bookmarks(profile: PdfProfile) -> list[_Start]:
     return starts
 
 
+def _contents_groups(ing: Ingested) -> list[list[int]]:
+    """The pages of every printed Contents in the book.
+
+    Usually there is one. A volume that binds two books together has one for
+    each, and each lists the page numbers of its own book.
+    """
+    groups: list[list[int]] = []
+    done = -1
+    for pg in ing.pages:
+        if pg.index <= done:
+            continue
+        if not groups and pg.index >= 40:
+            break  # the first Contents is in the front matter, or there is none
+        headed = any(_RE_CONTENTS.match(ln.text.strip()) for b in pg.blocks for ln in b.lines)
+        if not headed or (groups and not _looks_like_contents(pg)):
+            continue
+        pages = [pg.index]
+        # later Contents pages continue without a heading
+        for nxt in ing.pages[pg.index + 1 : pg.index + 6]:
+            if not (nxt.blocks and _looks_like_contents(nxt)):
+                break
+            pages.append(nxt.index)
+        groups.append(pages)
+        done = pages[-1]
+    return groups
+
+
 def _contents_pages(ing: Ingested) -> list[int]:
-    for pg in ing.pages[:40]:
-        for b in pg.blocks:
-            for ln in b.lines:
-                if _RE_CONTENTS.match(ln.text.strip()):
-                    pages = [pg.index]
-                    # later Contents pages continue without a heading
-                    for nxt in ing.pages[pg.index + 1 : pg.index + 6]:
-                        if not (nxt.blocks and _looks_like_contents(nxt)):
-                            break
-                        pages.append(nxt.index)
-                    return pages
-    return []
+    """The pages of the book's first Contents."""
+    groups = _contents_groups(ing)
+    return groups[0] if groups else []
 
 
 def _looks_like_contents(pg) -> bool:
@@ -343,28 +368,42 @@ def _solo_lines(ing: Ingested, cpages: list[int]) -> set[str]:
 
 
 def _starts_from_contents(ing: Ingested, fur: Furniture, profile: PdfProfile, warn) -> list[_Start]:
-    cpages = _contents_pages(ing)
-    if not cpages:
-        return []
+    groups = _contents_groups(ing)
+    starts: list[_Start] = []
+    for k, cpages in enumerate(groups):
+        # each Contents speaks for the pages up to the next one
+        until = groups[k + 1][0] if k + 1 < len(groups) else len(ing.pages)
+        starts += _starts_from_one_contents(ing, fur, profile, warn, cpages, until)
+    return sorted(starts, key=lambda x: x.page)
+
+
+def _starts_from_one_contents(
+    ing: Ingested, fur: Furniture, profile: PdfProfile, warn, cpages: list[int], until: int
+) -> list[_Start]:
     labels = fur.labels
-    first_arabic = next((i for i, x in enumerate(labels) if x == "1"), 0)
+    span = range(cpages[-1] + 1, until)
     targets: dict[int, str] = {}
+    last_roman = 0
     for cp in cpages:
         for b in ing.pages[cp].blocks:
             for ln in b.lines:
                 text = ln.text.replace("\u00ad", "").strip()
                 for m in _PAGE_TOKEN.finditer(text):
                     tok = m.group(1)
+                    if tok in ("i", "l") and last_roman > 1:
+                        # The front matter has run past page i already, so
+                        # this is page 1, misread: OCR confuses 1, l and i.
+                        tok = "1"
+                    elif not tok.isdigit() and tok.islower():
+                        last_roman = max(last_roman, roman_to_int(tok) or 0)
                     if tok.isdigit():
                         want = str(int(tok))
-                        idx = next(
-                            (i for i in range(first_arabic, len(labels)) if labels[i] == want), None
-                        )
+                    elif roman_to_int(tok) is None or not tok.islower():
+                        continue
                     else:
-                        if roman_to_int(tok) is None or not tok.islower():
-                            continue
-                        idx = next((i for i in range(0, first_arabic) if labels[i] == tok), None)
-                    if idx is None or idx <= cpages[-1]:
+                        want = tok
+                    idx = next((i for i in span if labels[i] == want), None)
+                    if idx is None:
                         continue
                     before = text[: m.start()].strip(" .•·\t")
                     targets.setdefault(idx, before)
@@ -391,6 +430,7 @@ def _starts_from_contents(ing: Ingested, fur: Furniture, profile: PdfProfile, wa
         if not title:
             title = clean_title(targets.get(idx, "")) or f"Section at page {labels[idx] or idx + 1}"
             warn(f"no display title on PDF page {idx + 1}; using Contents text {title!r}")
+        title = number_from_contents(title, targets.get(idx, ""))
         starts.append(_Start(idx, title, byline=byline))
 
     # Part-title pages: nearly empty pages with no running head just before
@@ -407,7 +447,83 @@ def _starts_from_contents(ing: Ingested, fur: Furniture, profile: PdfProfile, wa
             if 0 < len(lines) <= 6 and _RE_PART.match(text):
                 extra.append(_Start(p, _part_title(lines), hint=M.PART))
                 listed.add(p)
+
+    # Pages between the Contents and the first page it lists are not part of
+    # the Contents: a dedication, an epigraph, or an opening the Contents
+    # gives a page number that no page is labelled with. They get a section
+    # of their own, so that nothing is dropped with the Contents.
+    after = [s.page for s in starts + extra if s.page > cpages[-1]]
+    stop = min(after) if after else until
+    lead = next(
+        (
+            i
+            for i in range(cpages[-1] + 1, stop)
+            if ing.pages[i].blocks and not _blank(ing.pages[i])
+        ),
+        None,
+    )
+    if lead is not None:
+        _, title = title_from_opener(opener_blocks(ing.pages[lead].blocks, profile, contents_text))
+        if not title:
+            first = next((ln.text for b in ing.pages[lead].blocks for ln in b.lines), "")
+            title = clean_title(first)[:60] or "Front Matter"
+        extra.append(_Start(lead, title))
     return sorted(starts + extra, key=lambda s: s.page)
+
+
+_ENTRY_NUMBER = re.compile(r"^(?:chapter\s+)?[0-9]{1,2}[.:\s]+", re.I)
+
+
+def number_from_contents(title: str, entry: str) -> str:
+    """Give a chapter title the number its Contents entry carries.
+
+    An opener's chapter number is display type, often a lone figure, and is
+    what OCR most often misreads: 1 comes back as I or l. The Contents entry
+    is running text and reads true. When the two agree on the words, the
+    entry's number is used.
+    """
+    number = chapter_number(entry)
+    if not number or chapter_number(title):
+        return title
+    words = norm(_ENTRY_NUMBER.sub("", entry))
+    if not words:
+        return title
+    if norm(title) == words:
+        return f"{number}. {title}"
+    first, _, rest = title.partition(" ")
+    if len(first) <= 2 and norm(rest) == words:
+        return f"{number}. {rest}"
+    return title
+
+
+def _starts_from_headings(ing: Ingested, fur: Furniture) -> list[_Start]:
+    """Section starts read from the page itself: a top-level heading at its head.
+
+    The last resort, for a book with no bookmarks whose Contents page cannot
+    be matched to pages, as when a scan carries no page numbers at all.
+    """
+    levels = [b.level for b in ing.blocks() if b.kind == M.HEADING and b.level]
+    if not levels:
+        return []
+    top = min(levels)
+    starts: list[_Start] = []
+    for pg in ing.pages:
+        blocks = [b for b in pg.blocks if b.lines]
+        if not blocks or pg.index in fur.running_heads:
+            continue  # an opener carries no running head
+        first = blocks[0]
+        if first.kind != M.HEADING or first.level != top or first.bbox[1] > 0.45 * pg.height:
+            continue
+        lead = []
+        for b in blocks:
+            if b.kind != M.HEADING:
+                break
+            lead.append(b)
+        _, title = title_from_opener(lead)
+        if title:
+            hint = "contents" if _RE_CONTENTS.match(title) else ""
+            starts.append(_Start(pg.index, title, hint=hint))
+    return starts
 
 
 def _starts_from_parts(
@@ -443,6 +559,16 @@ def _starts_from_parts(
                 warn(f"no display title at the start of part {k + 1}; using {title!r}")
         starts.append(_Start(page, title, hint=hint, byline=byline))
     return sorted(starts, key=lambda s: s.page)
+
+
+def _blank(pg) -> bool:
+    """A page with nothing of the book on it: blank, or a scanning service's notice."""
+    text = norm(" ".join(ln.text for b in pg.blocks for ln in b.lines))
+    if text in ("", "this page intentionally left blank", "blank page"):
+        return True
+    return len(text) < 300 and text.startswith(
+        ("digitized by the internet archive", "digitized by google")
+    )
 
 
 def _part_title(lines: list[M.Line]) -> str:
@@ -500,6 +626,15 @@ def build_structure(
         if not starts:
             starts = _starts_from_contents(ing, fur, profile, warnings.append)
             source = "contents"
+            if sum(1 for x in starts if x.hint != "contents") < 2:
+                by_heading = _starts_from_headings(ing, fur)
+                if sum(1 for x in by_heading if x.hint != "contents") >= 2:
+                    if starts:
+                        warnings.append(
+                            "the Contents page could not be matched to pages; "
+                            "sections start at top-level headings"
+                        )
+                    starts, source = by_heading, "headings"
     if not starts:
         warnings.append("no bookmarks and no parsable Contents page: the book is one section")
         starts = [_Start(0, profile.metadata.get("title", "Book"))]
@@ -533,6 +668,7 @@ def build_structure(
         )
 
     _resolve_roles(sections)
+    _first_chapter(sections)
     opener_ids: set[str] = set()
     contents_text = ""
     if source in ("contents", "parts"):
@@ -541,6 +677,8 @@ def build_structure(
         )
     for sec in sections:
         sec.title = re.sub(r"^CHAPTER\b", "Chapter", sec.title)
+        if sec.title.isupper() and sec.role in (M.NOTES, M.BIBLIO, M.INDEX):
+            sec.title = sec.title.title()  # a heading set in capitals: "INDEX"
         if sec.role == M.CHAPTER:
             sec.number = chapter_number(sec.title)
         if sec.role in (M.COVER, "contents") or sec.title == "Title Page":
@@ -549,6 +687,24 @@ def build_structure(
         for b in opener_blocks(ing.pages[sec.start].blocks, profile, reference):
             opener_ids.add(b.id)
     return Structure(sections=sections, source=source, warnings=warnings, opener_ids=opener_ids)
+
+
+def _first_chapter(sections: list[M.Section]) -> None:
+    """Number the chapter before chapter 2 when its own number was not read.
+
+    A chapter number is display type, a lone figure, and a scan's 1 is the
+    figure OCR loses most. The section just before "2." is chapter 1 unless
+    its title says it is something else.
+    """
+    for i, sec in enumerate(sections):
+        if sec.role == M.CHAPTER and chapter_number(sec.title) == "2" and i > 0:
+            prev = sections[i - 1]
+            named = _RE_FRONTISH.match(prev.title) or _RE_CHAPTERISH.match(prev.title)
+            if prev.role in (M.FRONT, M.CHAPTER) and not chapter_number(prev.title) and not named:
+                if prev.title not in ("Title Page", "Contents"):
+                    prev.title = f"1. {prev.title}"
+                    prev.role, prev.epub_type = M.CHAPTER, "chapter"
+            return
 
 
 def _resolve_roles(sections: list[M.Section]) -> None:

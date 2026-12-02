@@ -33,6 +33,18 @@ ModeOpt = Annotated[
 NotesOpt = Annotated[
     str | None, typer.Option("--notes", help="Force the note style: endnote, footnote or none.")
 ]
+SourceOpt = Annotated[
+    str | None,
+    typer.Option("--source", help="Force the source kind: digital or scanned (default: detect)."),
+]
+OcrOpt = Annotated[
+    str | None,
+    typer.Option(
+        "--ocr",
+        help="Where scanned pages are read: local (this machine's GPU, default), modal, "
+        "or fast (CPU, no note links).",
+    ),
+]
 CheckOpt = Annotated[
     bool, typer.Option("--epubcheck/--no-epubcheck", help="Validate the EPUB with EPUBCheck.")
 ]
@@ -115,7 +127,7 @@ def _convert_one(pdf: Path, opts) -> int:
     except OutOfScopeError as exc:
         typer.secho(f"OUT OF SCOPE  {pdf.name}: {exc}", fg=typer.colors.RED, err=True)
         return 2
-    except (MarkerError, PandocError, ValueError, RuntimeError) as exc:
+    except (MarkerError, PandocError, ValueError, RuntimeError) as exc:  # incl. OCR server
         typer.secho(f"ERROR  {pdf.name}: {exc}", fg=typer.colors.RED, err=True)
         return 3
     rep = result.report
@@ -157,13 +169,15 @@ def convert_cmd(
     marker_mode: ModeOpt = None,
     notes: NotesOpt = None,
     epubcheck: CheckOpt = True,
+    source: SourceOpt = None,
+    ocr: OcrOpt = None,
 ) -> None:
     """Convert one book, a PDF or a folder of PDF parts, into an EPUB and a report."""
     from m2e.pipeline import Options
 
     opts = Options(
         work=work, books_dir=books, out_dir=out, force=force, show_page_numbers=not hide_page_numbers,
-        marker_mode=marker_mode, notes=notes, epubcheck=epubcheck,
+        marker_mode=marker_mode, notes=notes, epubcheck=epubcheck, source=source, ocr=ocr,
     )  # fmt: skip
     raise typer.Exit(code=_convert_one(pdf, opts))
 
@@ -176,12 +190,15 @@ def batch_cmd(
     force: ForceOpt = False,
     hide_page_numbers: HideOpt = False,
     epubcheck: CheckOpt = True,
+    ocr: OcrOpt = None,
 ) -> None:
     """Convert every book in a folder. One failure does not stop the rest.
 
     Each PDF in the folder is a book. Each subfolder that holds PDFs is one
-    book in parts.
+    book in parts. The model server for scanned books starts once, when the
+    first scanned book needs it, and stops when the batch ends.
     """
+    from m2e.ocr_server import OcrSession
     from m2e.pipeline import Options
     from m2e.source import is_book
 
@@ -190,17 +207,19 @@ def batch_cmd(
         typer.secho(f"No PDFs in {folder}", fg=typer.colors.RED, err=True)
         raise typer.Exit(code=2)
     outcome: dict[str, int] = {}
-    for pdf in pdfs:
-        opts = Options(
-            work=work, books_dir=books, force=force, show_page_numbers=not hide_page_numbers, epubcheck=epubcheck
-        )  # fmt: skip
-        try:
-            outcome[pdf.name] = _convert_one(pdf, opts)
-        except Exception:  # a batch keeps going; the traceback says what broke
-            typer.secho(
-                f"CRASH  {pdf.name}\n{traceback.format_exc()}", fg=typer.colors.RED, err=True
-            )
-            outcome[pdf.name] = 4
+    with OcrSession(work, typer.echo) as session:
+        for pdf in pdfs:
+            opts = Options(
+                work=work, books_dir=books, force=force, show_page_numbers=not hide_page_numbers,
+                epubcheck=epubcheck, ocr=ocr, ocr_session=session,
+            )  # fmt: skip
+            try:
+                outcome[pdf.name] = _convert_one(pdf, opts)
+            except Exception:  # a batch keeps going; the traceback says what broke
+                typer.secho(
+                    f"CRASH  {pdf.name}\n{traceback.format_exc()}", fg=typer.colors.RED, err=True
+                )
+                outcome[pdf.name] = 4
     passed = sum(1 for v in outcome.values() if v == 0)
     typer.echo(f"\n{passed} of {len(outcome)} books passed every hard invariant.")
     label = {
@@ -213,6 +232,36 @@ def batch_cmd(
     for name, code in outcome.items():
         typer.echo(f"  {label[code]:<20} {name[:70]}")
     raise typer.Exit(code=0 if passed == len(outcome) else 1)
+
+
+@app.command("ocr-server")
+def ocr_server_cmd(
+    action: Annotated[str, typer.Argument(help="start, stop or status")],
+    work: WorkOpt = Path("work"),
+) -> None:
+    """Control the local model server that reads scanned pages.
+
+    ``convert`` and ``batch`` start and stop it by themselves. Start it by
+    hand to keep the model loaded between runs.
+    """
+    from m2e import ocr_server
+
+    if action == "start":
+        server = ocr_server.ensure_server(work, typer.echo)
+        typer.echo(f"ready: {server.describe()}")
+    elif action == "stop":
+        if not ocr_server.stop_server(work, typer.echo):
+            typer.echo("no server was started from here")
+    elif action == "status":
+        state = ocr_server._read_state(work)
+        url = state.get("url", "")
+        ready = bool(url) and ocr_server.is_ready(url)
+        typer.echo(f"{'ready' if ready else 'not running'}{': ' + url if ready else ''}")
+        binary = ocr_server.find_binary()
+        typer.echo(f"llama-server: {binary or 'not found'}")
+    else:
+        typer.secho("action must be start, stop or status", fg=typer.colors.RED, err=True)
+        raise typer.Exit(code=2)
 
 
 if __name__ == "__main__":

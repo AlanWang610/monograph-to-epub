@@ -173,6 +173,11 @@ class Emitter:
                     i += 1
                 parts += ["<blockquote>\n" + "\n".join(inner) + "\n</blockquote>", ""]
                 after_break = True
+            elif p.kind == M.P_VERSE:
+                # each stanza is a paragraph whose line breaks are kept
+                parts += [f'<p class="verse">{self.runs_html(p.runs)}</p>', ""]
+                after_break = True
+                i += 1
             elif p.kind == M.P_FIGURE:
                 caption = ""
                 if (
@@ -219,7 +224,10 @@ class Emitter:
                     if after_break or not p.indent:
                         classes.append("ni")
                 attr = f' class="{" ".join(classes)}"' if classes else ""
-                parts += [f"<p{attr}>{self.runs_html(p.runs)}</p>", ""]
+                # the notice that the text is OCR is ours, not the book's: it
+                # stays out of the count that is checked against the source
+                body = self.runs_html(p.runs, count=p.cls != "ocr-note")
+                parts += [f"<p{attr}>{body}</p>", ""]
                 after_break = False
                 i += 1
 

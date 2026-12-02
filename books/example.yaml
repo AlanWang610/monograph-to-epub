@@ -32,7 +32,16 @@ date: "2020"
 isbn: "9780000000002"
 language: en
 
-# Stage 1. `fast` adds CPU OCR for a book whose text layer is garbled.
+# Source. A PDF whose pages are images of the printed page is a scan and is
+# read by OCR. Detection is automatic; this forces it either way.
+# source: scanned                 # digital | scanned
+
+# Where a scanned book's pages are read: `local` is this machine's GPU,
+# `modal` is the Modal app, `fast` is CPU OCR, which cannot link notes.
+# ocr: local
+
+# Stage 1 for a born-digital book. `fast` adds CPU OCR when the text layer is
+# garbled.
 marker_mode: no_ocr
 
 # Notes. `auto` detects the style; `none` leaves superscripts unlinked.

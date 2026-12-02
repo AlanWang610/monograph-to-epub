@@ -1,11 +1,14 @@
-"""The conversion pipeline: one PDF in, one EPUB and one report out."""
+"""The conversion pipeline: one book in, one EPUB and one report out.
+
+A book is a PDF or a folder of PDF parts, born-digital or scanned.
+"""
 
 from __future__ import annotations
 
 import shutil
 import time
 from collections import Counter
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field
 from importlib import resources
 from pathlib import Path
 
@@ -13,7 +16,15 @@ import pymupdf
 
 from m2e import model as M
 from m2e.bookmeta import BookConfig, build_config, meta_yaml
-from m2e.marker_run import MARKER_VERSION, merge_marker_pages, run_marker, run_marker_many
+from m2e.marker_run import (
+    MARKER_VERSION,
+    merge_marker_pages,
+    page_nodes,
+    run_marker,
+    run_marker_chunked,
+    run_marker_many,
+)
+from m2e.ocr_server import OcrSession
 from m2e.probe import PdfProfile
 from m2e.report import HARD, INFO, SOFT, Report
 from m2e.source import SMALL_GAP, BookInput, load_book
@@ -21,7 +32,14 @@ from m2e.stage2.emit import SKIP_ROLES, emit_book
 from m2e.stage2.figures import extract_figures, render_cover
 from m2e.stage2.furniture import detect_furniture
 from m2e.stage2.ingest import Ingested, ingest
-from m2e.stage2.notes import NotesResult, detach_chapter_notes, run_endnotes
+from m2e.stage2.notes import (
+    NotesResult,
+    detach_chapter_notes,
+    detach_page_footnotes,
+    is_footnote_style,
+    run_endnotes,
+)
+from m2e.stage2.ocrtext import NOMINAL_SIZE
 from m2e.stage2.paragraphs import AssemblyStats, Joiner, assemble_section, find_heading_styles
 from m2e.stage2.structure import build_structure
 from m2e.stage2.textfix import apply_textfix
@@ -30,6 +48,11 @@ from m2e.stage3.pagelist import finish_epub
 from m2e.stage3.pandoc import build_epub, pandoc_version
 
 COVERAGE_TOLERANCE = 0.01  # starting value from scope.md; tune on the corpus
+OCR_NOTICE = (
+    "The text of this edition was read from a scanned copy by optical character "
+    "recognition and has not been proofread. The small grey numbers in the text mark "
+    "the pages of the print edition."
+)
 
 
 @dataclass
@@ -42,6 +65,9 @@ class Options:
     marker_mode: str | None = None
     notes: str | None = None
     epubcheck: bool = True
+    source: str | None = None  # force the source kind: digital | scanned
+    ocr: str | None = None  # where scanned pages are read: local | modal | fast
+    ocr_session: OcrSession | None = None  # a model server shared by a batch
 
 
 @dataclass
@@ -76,18 +102,86 @@ def _source_chars(
     return total
 
 
-def _stage1(book_in: BookInput, cfg: BookConfig, opts: Options, log) -> tuple[dict, bool]:
-    """Marker's page tree for the whole book, and whether it all came from cache."""
-    mode = cfg.marker_mode or "no_ocr"
-    if not book_in.is_parts:
-        part = book_in.parts[0]
+@dataclass
+class Stage1:
+    tree: dict  # Marker's page tree for the whole book
+    cached: bool  # nothing had to be converted
+    ocr_pages: set[int]  # pages whose text is OCR
+    engine: str = ""  # how the scanned pages were read, for the report
+    mode: str = "no_ocr"
+    unread: list[int] = field(default_factory=list)  # scanned pages OCR returned nothing for
+
+
+def _stage1(book_in: BookInput, cfg: BookConfig, opts: Options, log) -> Stage1:
+    """Run Marker over the book: each part in the mode its source calls for."""
+    parts = book_in.parts
+    scanned = [cfg.source == "scanned" or (cfg.source != "digital" and p.scanned) for p in parts]
+    trees: list[dict] = [{} for _ in parts]
+    cached = True
+    engine = ""
+
+    digital = [i for i, is_scan in enumerate(scanned) if not is_scan]
+    mode = cfg.marker_mode if cfg.marker_mode not in ("", "vllm") else "no_ocr"
+    if len(digital) == 1:
+        part = parts[digital[0]]
         res = run_marker(part.path, part.sha256, opts.work, mode=mode, log=log)
-        return res.load(), res.from_cache
-    results = run_marker_many(
-        [(p.path, p.sha256) for p in book_in.parts], opts.work, mode=mode, log=log
-    )
-    trees = [r.load() for r in results]
-    return merge_marker_pages(trees, book_in.page_map), all(r.from_cache for r in results)
+        trees[digital[0]], cached = res.load(), res.from_cache
+    elif digital:
+        results = run_marker_many(
+            [(parts[i].path, parts[i].sha256) for i in digital], opts.work, mode=mode, log=log
+        )
+        for i, res in zip(digital, results, strict=True):
+            trees[i] = res.load()
+            cached = cached and res.from_cache
+
+    todo = [i for i, is_scan in enumerate(scanned) if is_scan]
+    if todo:
+        where = cfg.ocr or "local"
+        if where == "fast" or cfg.marker_mode == "fast":
+            engine, mode = "Marker's CPU OCR (fast mode), which marks no superscripts", "fast"
+            for i in todo:
+                trees[i], hit = run_marker_chunked(
+                    parts[i].path, parts[i].sha256, parts[i].pages, opts.work, mode="fast",
+                    log=log, backend="local-cpu",
+                )  # fmt: skip
+                cached = cached and hit
+        elif where == "modal":
+            from m2e.modal_client import run_modal
+
+            engine, mode = "the Surya 2.5 vision model on Modal", "vllm"
+            for i, (tree, hit) in zip(
+                todo, run_modal([parts[i] for i in todo], opts.work, log=log), strict=True
+            ):
+                trees[i] = tree
+                cached = cached and hit
+        elif where == "local":
+            engine, mode = "the Surya 2.5 vision model on this machine (llama.cpp)", "vllm"
+            session = opts.ocr_session or OcrSession(opts.work, log)
+            try:
+                for i in todo:
+                    part = parts[i]
+                    # the server starts only if a page is not yet in the cache
+                    trees[i], hit = run_marker_chunked(
+                        part.path, part.sha256, part.pages, opts.work, mode="vllm",
+                        log=log, env=lambda: session.get().env(), backend="local",
+                    )  # fmt: skip
+                    cached = cached and hit
+            finally:
+                if opts.ocr_session is None:
+                    session.close()
+        else:
+            raise ValueError(f"--ocr {where!r} is not one of local, modal, fast")
+
+    tree = merge_marker_pages(trees, book_in.page_map) if book_in.is_parts else trees[0]
+    image_pages = [set(p.profile.image_pages) for p in parts]
+    ocr_pages = {
+        j
+        for j, (pi, local) in enumerate(book_in.page_map)
+        if scanned[pi] and (cfg.source == "scanned" or local in image_pages[pi])
+    }
+    have = set(page_nodes(tree))
+    unread = sorted(j for j in ocr_pages if j not in have)
+    return Stage1(tree, cached, ocr_pages, engine, mode, unread)
 
 
 def convert(path: Path, opts: Options, log=print) -> Result:
@@ -112,11 +206,19 @@ def convert(path: Path, opts: Options, log=print) -> Result:
         cfg.marker_mode = opts.marker_mode
     if opts.notes:
         cfg.notes = opts.notes
+    if opts.source:
+        cfg.source = opts.source
+    if opts.ocr:
+        cfg.ocr = opts.ocr
     slug = cfg.slug
     packaging = f"{len(book_in.parts)} parts, " if book_in.is_parts else ""
-    log(
-        f"[{slug}] {packaging}{profile.page_count} pages, markers: {profile.marker_encoding}, hyphens: {profile.hyphen_encoding}"
-    )
+    scanned_parts = sum(1 for p in book_in.parts if p.scanned)
+    if cfg.source == "scanned" or (cfg.source != "digital" and scanned_parts):
+        log(f"[{slug}] {packaging}{profile.page_count} pages, scanned: the text will be OCR")
+    else:
+        log(
+            f"[{slug}] {packaging}{profile.page_count} pages, markers: {profile.marker_encoding}, hyphens: {profile.hyphen_encoding}"
+        )
 
     source_name = book_in.name + (f" ({len(book_in.parts)} parts)" if book_in.is_parts else "")
     report = Report(slug=slug, source=source_name, title=cfg.full_title, authors=cfg.authors)
@@ -130,10 +232,15 @@ def convert(path: Path, opts: Options, log=print) -> Result:
         shutil.rmtree(images_dir)
 
     # ---- stage 1 ---------------------------------------------------------
-    marker_json, marker_cached = _stage1(book_in, cfg, opts, log)
+    s1 = _stage1(book_in, cfg, opts, log)
+    marker_cached = s1.cached
+    scanned_book = len(s1.ocr_pages) > 0.5 * max(profile.page_count, 1)
+    if scanned_book:
+        # the PDF's own text layer, if it has one, says nothing about the type
+        profile.body_font, profile.body_size = "ocr-p", NOMINAL_SIZE
 
     # ---- stage 2 ---------------------------------------------------------
-    ing = ingest(marker_json, doc)
+    ing = ingest(s1.tree, doc, s1.ocr_pages)
     for b in ing.blocks():
         if b.id in cfg.block_types:
             b.kind = cfg.block_types[b.id]
@@ -161,10 +268,21 @@ def convert(path: Path, opts: Options, log=print) -> Result:
     skip.add(0)  # the first page is the cover image
     figs = extract_figures(doc, ing, profile, images_dir, skip_pages=skip)
 
-    joiner = Joiner(profile.hyphen_encoding, ing)
+    hyphens = "plain" if scanned_book else profile.hyphen_encoding
+    joiner = Joiner(hyphens, ing)
     chapter_groups = {}
+    footnotes = False
     if cfg.notes not in ("none", "footnote"):
         chapter_groups = detach_chapter_notes(st.sections, ing, st, joiner)
+    has_notes_section = any(x.role == M.NOTES for x in st.sections)
+    if cfg.notes == "footnote" or (
+        cfg.notes == "auto" and not chapter_groups and not has_notes_section
+    ):
+        # Footnotes are found by the vision model's labels, so on scanned
+        # pages only. A born-digital footnote-style book is not handled yet.
+        if is_footnote_style(ing) or (cfg.notes == "footnote" and s1.ocr_pages):
+            chapter_groups = detach_page_footnotes(st.sections, ing, st, joiner)
+            footnotes = bool(chapter_groups)
     heading_levels = find_heading_styles(ing, st, profile)
     stats = AssemblyStats()
     swallowed: set[str] = set()
@@ -181,11 +299,22 @@ def convert(path: Path, opts: Options, log=print) -> Result:
             sec, ing, fur, profile, st, joiner, heading_levels, stats, figs.by_page
         )
 
+    if s1.ocr_pages:
+        first = next((x for x in st.sections if x.role not in SKIP_ROLES and x.paras), None)
+        if first is not None:
+            first.paras.append(
+                M.Para(M.P_PARA, [M.Run(OCR_NOTICE)], page=first.end, cls="ocr-note")
+            )
+
     notes = NotesResult()
-    if cfg.notes == "footnote":
-        raise ValueError("footnote-style notes are not implemented yet (scope.md, Phase 2)")
+    if cfg.notes == "footnote" and not s1.ocr_pages:
+        raise ValueError(
+            "footnote-style notes are handled on scanned books only so far (scope.md, Phase 2)"
+        )
     if cfg.notes != "none":
         notes = run_endnotes(st.sections, ing, st, joiner, chapter_groups)
+        if footnotes:
+            notes.style = "footnote"
     ignore = set(cfg.ignore_superscripts)
     notes.unlinked_markers = [m for m in notes.unlinked_markers if m not in ignore]
 
@@ -237,6 +366,7 @@ def convert(path: Path, opts: Options, log=print) -> Result:
         swallowed,
         cfg,
         book_in,
+        s1,
     )
     report.stats.update(
         pages=profile.page_count,
@@ -244,6 +374,7 @@ def convert(path: Path, opts: Options, log=print) -> Result:
         paragraphs=stats.paragraphs,
         headings=stats.headings,
         block_quotes=stats.quotes,
+        verse_passages=stats.verse,
         page_markers=len(em.page_ids),
         paragraphs_joined_across_pages=stats.page_joins,
         notes=em.notes,
@@ -257,14 +388,18 @@ def convert(path: Path, opts: Options, log=print) -> Result:
         hyphens_kept=joiner.stats["hyphen-kept"],
         hyphens_uncertain=joiner.stats["hyphen-uncertain"],
         marker_version=MARKER_VERSION,
-        marker_mode=cfg.marker_mode or "no_ocr",
+        marker_mode=s1.mode,
         marker_from_cache=str(marker_cached),
+        source_kind="scanned"
+        if scanned_book
+        else ("born-digital with scanned pages" if s1.ocr_pages else "born-digital"),
+        pages_read_by_ocr=len(s1.ocr_pages),
         pandoc_version=pandoc_version(),
         structure_source=st.source,
         page_label_source=fur.label_source,
         note_style=notes.style,
         marker_encoding=profile.marker_encoding,
-        hyphen_encoding=profile.hyphen_encoding,
+        hyphen_encoding=hyphens,
     )
     report.stats["note_groups"] = [asdict(g) for g in notes.groups]
     report.stats["text_repairs"] = fixes
@@ -316,7 +451,13 @@ def _validate(
     swallowed,
     cfg,
     book_in,
+    s1,
 ) -> None:
+    # A scanned book is held to a lower bar: OCR loses some note markers, so
+    # the note checks are reported and do not block the build.
+    scanned = len(s1.ocr_pages) > 0.5 * max(len(ing.pages), 1)
+    note_kind = SOFT if scanned else HARD
+
     # ---- hard ------------------------------------------------------------
     marker_items: list[str] = []
     for g in notes.groups:
@@ -341,7 +482,7 @@ def _validate(
             )
     report.add(
         "Marker set equals note set in each chapter",
-        HARD,
+        note_kind,
         not marker_items,
         f"{notes.total_linked} of {notes.total_notes} notes linked"
         if notes.total_notes
@@ -351,14 +492,14 @@ def _validate(
     gaps = [f"{g.section}: {', '.join(g.number_gaps[:10])}" for g in notes.groups if g.number_gaps]
     report.add(
         "Note numbers run 1 to N without gaps or repeats",
-        HARD,
+        note_kind,
         not gaps,
         f"{len(notes.groups)} note groups",
         gaps,
     )
-    link_items = [f"broken link {x}" for x in checkup.broken_links] + [
-        f"note without back-link {x}" for x in checkup.notes_without_backlink
-    ]
+    link_items = [f"broken link {x}" for x in checkup.broken_links]
+    if not scanned:  # on a scan a note without a marker is counted above, not here
+        link_items += [f"note without back-link {x}" for x in checkup.notes_without_backlink]
     if not checkup.raw_html_survived:
         link_items.append(
             f"EPUB has {checkup.noterefs} note links and {checkup.notes} notes; {em.noterefs} and {em.notes} were written"
@@ -387,11 +528,12 @@ def _validate(
     source = _source_chars(ing, st.sections, st.opener_ids, swallowed)
     written = em.chars
     drift = abs(written - source) / source if source else 0.0
+    origin = "read from the scan" if scanned else "in the PDF text layer"
     report.add(
-        "Text written is within 1% of the PDF text layer",
+        "Text written is within 1% of the text read from the PDF",
         SOFT,
         drift <= COVERAGE_TOLERANCE,
-        f"{written:,} letters and digits written, {source:,} in the PDF text layer ({drift:.2%} apart)",
+        f"{written:,} letters and digits written, {source:,} {origin} ({drift:.2%} apart)",
     )
     report.add(
         "No private-use or replacement characters",
@@ -405,7 +547,13 @@ def _validate(
     report.add(
         "Printed page numbers increase monotonically",
         SOFT,
-        backward == 0 and fur.label_conflicts == 0,
+        # on a scan a running head is OCR, and a misread figure is not a
+        # wrong page number: a few disagreements are expected
+        backward == 0
+        and (
+            fur.label_conflicts == 0
+            or (scanned and fur.label_conflicts <= 0.05 * max(len(fur.folios), 1))
+        ),
         f"{len(numbers)} numbered pages from {fur.label_source}; {backward} steps backward, {fur.label_conflicts} folios disagreeing",
     )
     repeats: Counter[str] = Counter()
@@ -445,6 +593,37 @@ def _validate(
         )
 
     # ---- info ------------------------------------------------------------
+    if s1.ocr_pages:
+        report.add(
+            "Pages read by OCR",
+            INFO,
+            True,
+            f"{len(s1.ocr_pages)} of {len(ing.pages)} pages, by {s1.engine}. "
+            "The text is not proofread.",
+        )
+        if s1.unread:
+            report.add(
+                "Scanned pages that could not be read",
+                INFO,
+                True,
+                f"{len(s1.unread)} pages are empty in the EPUB; check them against the PDF",
+                [book_in.where(j) for j in s1.unread],
+            )
+        lost = notes.total_notes - notes.total_linked
+        if notes.total_notes:
+            report.add(
+                "Notes with no marker found in the text",
+                INFO,
+                True,
+                f"{lost} of {notes.total_notes} ({lost / notes.total_notes:.1%})",
+            )
+    if fur.label_source == "folios" and fur.filled_labels:
+        report.add(
+            "Printed page numbers filled in from neighbouring pages",
+            INFO,
+            True,
+            f"{fur.filled_labels} pages carry no number of their own",
+        )
     if book_in.is_parts:
         dropped = sum(len(p.dropped) for p in book_in.parts)
         small = [g for g in book_in.gaps if g.size <= SMALL_GAP]

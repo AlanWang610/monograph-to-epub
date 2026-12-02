@@ -157,6 +157,25 @@ def extract_figures(
         area = page.rect.width * page.rect.height
         figs: list[Fig] = []
 
+        if pd.ocr:
+            # The whole page is one image, so the PDF cannot say where its
+            # pictures are. Marker's boxes can.
+            native = max(
+                (im.get("width", 0) / max(page.rect.width, 1) for im in page.get_image_info()),
+                default=2.5,
+            )
+            for b in pd.blocks:
+                if b.kind not in (M.FIGURE, M.TABLE):
+                    continue
+                w, h = b.bbox[2] - b.bbox[0], b.bbox[3] - b.bbox[1]
+                if w < 30 or h < 30 or w * h < 0.008 * area:
+                    continue
+                kind = "table" if b.kind == M.TABLE else "image"
+                figs.append(Fig(pno, b.bbox, M.Para(M.P_FIGURE, page=pno, y0=b.bbox[1]), kind=kind))
+                figs[-1].para.size = native
+            _finish_page(page, pno, figs, out_dir, res)
+            continue
+
         # raster images
         infos = []
         for im in page.get_image_info(xrefs=True):
@@ -225,24 +244,8 @@ def extract_figures(
             )
             figs[-1].para.size = 2.5
 
-        for i, f in enumerate(sorted(figs, key=lambda f: f.bbox[1])):
-            pix = _render(page, f.bbox, f.para.size)
-            name, size = _save(pix, out_dir / f"p{pno + 1:04d}-{i + 1}")
-            f.para.image = name
-            f.para.size = 0.0
-            f.para.alt = {"table": "Table", "drawing": "Chart", "image": "Figure"}[
-                f.kind
-            ] + f" on page {pno + 1}"
-            res.files.append(name)
-            res.bytes += size
-            if f.kind == "image":
-                res.images += 1
-            elif f.kind == "table":
-                res.tables += 1
-            else:
-                res.drawings += 1
+        _finish_page(page, pno, figs, out_dir, res)
         if figs:
-            res.by_page[pno] = figs
             # small type right beside a figure is its caption
             for b in pd.blocks:
                 if not b.lines or b.kind in (M.CAPTION, M.HEADING, M.TABLE):
@@ -253,6 +256,30 @@ def extract_figures(
                     ):
                         b.kind = M.CAPTION
     return res
+
+
+def _finish_page(
+    page: pymupdf.Page, pno: int, figs: list[Fig], out_dir: Path, res: FigureResult
+) -> None:
+    """Render a page's figures to files and record them."""
+    for i, f in enumerate(sorted(figs, key=lambda f: f.bbox[1])):
+        pix = _render(page, f.bbox, f.para.size)
+        name, size = _save(pix, out_dir / f"p{pno + 1:04d}-{i + 1}")
+        f.para.image = name
+        f.para.size = 0.0
+        f.para.alt = {"table": "Table", "drawing": "Chart", "image": "Figure"}[
+            f.kind
+        ] + f" on page {pno + 1}"
+        res.files.append(name)
+        res.bytes += size
+        if f.kind == "image":
+            res.images += 1
+        elif f.kind == "table":
+            res.tables += 1
+        else:
+            res.drawings += 1
+    if figs:
+        res.by_page[pno] = figs
 
 
 def _starts_caption(block: M.Block) -> bool:

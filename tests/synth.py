@@ -28,6 +28,25 @@ WORDS = (
 ).split()
 
 
+def ocr_text(lines: list[str], verse: bool = False) -> str:
+    """The lines of a block as an OCR model would write them.
+
+    Prose is rejoined and a word hyphenated at a line end is made whole.
+    A raised figure ``^12^`` becomes ``<sup>12</sup>``. Verse keeps its
+    lines, separated by ``<br/>``.
+    """
+    if verse:
+        text = "<br/>".join(lines)
+    else:
+        text = ""
+        for line in lines:
+            if text.endswith("-") and line[:1].islower():
+                text = text[:-1] + line
+            else:
+                text = f"{text} {line}" if text else line
+    return _MARK.sub(lambda m: f"<sup>{m.group(1)}</sup>", text)
+
+
 def filler(n_lines: int, seed: int = 0, width: int = 9) -> list[str]:
     """Deterministic lines of plain prose, each ending mid-sentence."""
     out = []
@@ -62,13 +81,18 @@ class SynthBook:
             length = pymupdf.get_text_length(text, "helv", 8)
             x = LEFT if verso else RIGHT - length
             self.page.insert_text((x, HEAD_Y), text, fontname="helv", fontsize=8)
-            self._record("PageHeader", (x, HEAD_Y - 8, x + length, HEAD_Y + 2), f"<p>{text}</p>")
+            self._record(
+                "PageHeader",
+                (x, HEAD_Y - 8, x + length, HEAD_Y + 2),
+                f"<p>{text}</p>",
+                f'<p></p><p block-type="PageHeader">{text}</p>',
+            )
         return idx
 
     def bookmark(self, title: str, level: int = 1) -> None:
         self.toc.append([level, title, self.page.number + 1])
 
-    def _record(self, btype: str, bbox, html: str) -> None:
+    def _record(self, btype: str, bbox, html: str, ocr_html: str | None = None) -> None:
         idx = self.page.number
         x0, y0, x1, y1 = bbox
         self.blocks[idx].append(
@@ -76,6 +100,9 @@ class SynthBook:
                 "id": f"/page/{idx}/{btype}/{len(self.blocks[idx])}",
                 "block_type": btype,
                 "html": html,
+                # what an OCR model would return for this block: the words,
+                # with markup, where ``html`` above only stands in for them
+                "ocr_html": html if ocr_html is None else ocr_html,
                 "polygon": [[x0, y0], [x1, y0], [x1, y1], [x0, y1]],
                 "children": None,
             }
@@ -118,8 +145,13 @@ class SynthBook:
         hanging: bool = False,
         continues: bool = False,
         btype: str = "Text",
+        verse: bool = False,
     ) -> None:
-        """One paragraph block from pre-broken lines."""
+        """One paragraph block from pre-broken lines.
+
+        ``verse`` says the line breaks belong to the text, which an OCR model
+        reports with ``<br>``.
+        """
         y0 = self.y - size
         x1 = left
         for i, line in enumerate(lines):
@@ -130,10 +162,12 @@ class SynthBook:
             x1 = max(x1, self._draw_line(x, line, font, size))
             self.y += size * LEADING
         cls = ' class="has-continuation"' if continues else ""
+        tag = "h2" if btype == "SectionHeader" else "p"
         self._record(
             btype,
             (left, y0, max(x1, RIGHT), self.y - size * LEADING + 3),
             f'<p block-type="Text"{cls}>…</p>',
+            f"<{tag}>{ocr_text(lines, verse)}</{tag}>",
         )
         self.y += 2
 
@@ -149,16 +183,20 @@ class SynthBook:
 
     # ---- output ---------------------------------------------------------------
 
-    def marker_json(self) -> dict:
+    def marker_json(self, ocr: bool = False) -> dict:
+        """Marker's block tree: for the text layer, or as OCR would return it."""
         children = []
         for idx in range(self.doc.page_count):
+            blocks = self.blocks.get(idx, [])
+            if ocr:
+                blocks = [dict(b, html=b["ocr_html"]) for b in blocks]
             children.append(
                 {
                     "id": f"/page/{idx}/Page/0",
                     "block_type": "Page",
                     "html": "",
                     "polygon": [[0, 0], [WIDTH, 0], [WIDTH, HEIGHT], [0, HEIGHT]],
-                    "children": self.blocks.get(idx, []),
+                    "children": blocks,
                 }
             )
         return {"block_type": "Document", "children": children}
@@ -169,19 +207,41 @@ class SynthBook:
         self.doc.save(path)
         return path
 
+    def save_scan(self, path: Path, two_up: bool = False) -> Path:
+        """Save the book as a scan: each page one image, no text, no bookmarks."""
+        out = pymupdf.open()
+        for page in self.doc:
+            pix = page.get_pixmap(dpi=100, colorspace=pymupdf.csGRAY)
+            width = WIDTH * (2.4 if two_up else 1)
+            new = out.new_page(width=width, height=HEIGHT)
+            new.insert_image(new.rect, pixmap=pix, keep_proportion=False)
+        out.save(path)
+        return path
 
-def endnote_book() -> SynthBook:
+
+def endnote_book(contents: bool = False) -> SynthBook:
     """A seven-page book: title page, two chapters, a notes section.
 
     It exercises running heads with folios, a chapter opener, superscript
     markers, a word hyphenated at a line end, a paragraph and a hyphenated
     word that both cross a page break, and notes with a first-line indent.
+
+    ``contents`` adds a printed Contents page, which is all a scan has to
+    find its chapters by.
     """
     b = SynthBook()
 
     b.new_page()  # 0: title page
     b.heading("A Synthetic Monograph", size=20)
     b.lines(["Test Author"], indent=0)
+    if contents:
+        b.new_page()
+        b.heading("Contents")
+        b.lines(
+            ["Introduction     1", "1. The Harbor Ledgers     3", "Notes     5"],
+            indent=0,
+            verse=True,
+        )
 
     b.new_page()  # 1: introduction opener, no running head
     b.bookmark("Introduction")
@@ -377,3 +437,56 @@ def parts_book(folder: Path, skip: tuple[int, ...] = (), **kw) -> dict[str, dict
         part.save(folder / name)
         trees[name] = part.marker_json()
     return trees
+
+
+def footnote_book() -> SynthBook:
+    """Two chapters whose notes sit at the foot of each page.
+
+    Numbers start over with each chapter. The second note of chapter 1 runs
+    over to the foot of the next page, where it continues without a number.
+    """
+    b = SynthBook()
+
+    def foot(lines: list[str]) -> None:
+        b.lines(lines, indent=0, size=SMALL, btype="Footnote")
+
+    b.new_page()
+    b.heading("A Book with Footnotes", size=20)
+    b.lines(["Test Author"], indent=0)
+    b.new_page()
+    b.heading("Contents")
+    b.lines(["1. The Harbor Ledgers     1", "2. The Market Letters     3"], indent=0, verse=True)
+
+    b.new_page()  # printed page 1
+    b.heading("1")
+    b.heading("The Harbor Ledgers")
+    b.lines(filler(8, 1) + ["and the first claim rests on the ledger.^1^"], indent=0)
+    b.lines(filler(8, 2) + ["and a second claim follows it.^2^"])
+    b.y = 520.0
+    foot(["1. Harbor ledger for the winter season, folio three."])
+    foot(["2. The same ledger, folio nine, which records a letter that was"])
+
+    b.new_page(head="The Harbor Ledgers", folio=2)
+    b.lines(filler(8, 3) + ["and a third claim closes the chapter.^3^"], indent=0)
+    b.y = 520.0
+    foot(["carried along the river and counted among the later records."])
+    foot(["3. A letter gathered with the others."])
+
+    b.new_page()  # printed page 3
+    b.heading("2")
+    b.heading("The Market Letters")
+    b.lines(filler(8, 4) + ["which the first note of this chapter records.^1^"], indent=0)
+    b.lines(filler(8, 5) + ["and the chapter turns to its second source.^2^"])
+    b.y = 520.0
+    foot(["1. Market record, early season."])
+    foot(["2. Archive letter, between winter and the market."])
+
+    for k in range(3):  # printed pages 4 to 6, a footnote on each
+        b.new_page(head="The Market Letters", folio=4 + k)
+        b.lines(filler(8, 6 + k) + [f"and a further claim is made here.^{3 + k}^"], indent=0)
+        b.y = 520.0
+        foot([f"{3 + k}. Market record number {k}, later season."])
+
+    b.new_page(head="The Market Letters", folio=7)
+    b.lines(filler(9, 12) + ["and here the chapter ends."], indent=0)
+    return b

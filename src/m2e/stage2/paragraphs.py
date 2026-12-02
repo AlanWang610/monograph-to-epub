@@ -324,6 +324,7 @@ class AssemblyStats:
     page_joins: int = 0
     page_breaks: int = 0
     quotes: int = 0
+    verse: int = 0
     promoted_headings: int = 0
     demoted_headings: int = 0
     heading_styles: list[tuple[str, float]] = field(default_factory=list)
@@ -455,7 +456,27 @@ def assemble_section(
         covered = [f.bbox for f in figs if getattr(f, "swallow_text", False)]
 
         first_text_done = False
-        for b in blocks:
+        if pg.ocr:
+            column = _ocr_column(blocks)
+            for b in blocks:
+                for para in ocr_block_paras(b, sec, column, pg.width, joiner, stats):
+                    if (
+                        not first_text_done
+                        and para.kind == M.P_PARA
+                        and last_text is not None
+                        and continues_sentence(last_text, para.text)
+                    ):
+                        join_across_page(last_text, para.runs, joiner, pending_breaks, stats)
+                        pending_breaks = []
+                        last_text.block_ids.append(b.id)
+                    else:
+                        page_items.append((para.y0, para))
+                    if para.kind != M.P_CAPTION:
+                        first_text_done = True
+            blocks_iter: list[M.Block] = []
+        else:
+            blocks_iter = blocks
+        for b in blocks_iter:
             if not b.lines:
                 continue
             if covered:
@@ -575,63 +596,12 @@ def assemble_section(
                     )
                     and (last_block.continues or not ends_sentence(last_text))
                 ):
-                    nxt = lines_to_runs(lines, joiner)
-                    runs = last_text.runs
-                    while (
-                        runs
-                        and runs[-1].kind == M.R_TEXT
-                        and not runs[-1].cand
-                        and not runs[-1].text.strip()
-                    ):
-                        runs.pop()
-                    glue = ""
-                    if runs and runs[-1].kind == M.R_TEXT and not runs[-1].cand:
-                        before = runs[-1].text
-                        after = joiner.join(before, _first_text(nxt))
-                        if after.endswith(" ") and not before.endswith(" "):
-                            runs[-1].text, glue = after.rstrip(" "), " "
-                        else:
-                            runs[-1].text = after
-                    else:
-                        glue = " "
-                    if nxt and nxt[0].kind == M.R_TEXT and not nxt[0].cand:
-                        nxt[0].text = nxt[0].text.lstrip()
-                    # The page break sits where the page turned. If it turned
-                    # inside a hyphenated word, the marker goes after that
-                    # word rather than in the middle of it.
-                    mid_word = (
-                        not glue
-                        and runs
-                        and runs[-1].kind == M.R_TEXT
-                        and runs[-1].text[-1:].isalpha()
-                        and nxt
-                        and nxt[0].kind == M.R_TEXT
-                        and not nxt[0].cand
-                        and nxt[0].text[:1].isalpha()
+                    join_across_page(
+                        last_text, lines_to_runs(lines, joiner), joiner, pending_breaks, stats
                     )
-                    if mid_word:
-                        head = re.match(r"[^\s—–]+", nxt[0].text).group(0)
-                        first = nxt[0]
-                        runs.append(
-                            M.Run(
-                                head,
-                                italic=first.italic,
-                                bold=first.bold,
-                                smallcaps=first.smallcaps,
-                            )
-                        )
-                        first.text = first.text[len(head) :]
-                    for lab in pending_breaks:
-                        runs.append(M.Run(kind=M.R_PAGEBREAK, ref=lab))
-                        stats.page_breaks += 1
                     pending_breaks = []
-                    if glue:
-                        runs.append(M.Run(glue))
-                    runs.extend(nxt)
-                    last_text.block_ids.append(b.id)
                     if last_text.cont_inset is None:
                         last_text.cont_inset = here_inset
-                    stats.page_joins += 1
                     joined = True
                 if kind != M.P_CAPTION:
                     first_text_done = (
@@ -711,6 +681,150 @@ def assemble_section(
             for r in p.runs:
                 r.bold = False
     return [p for p in out if p.runs or p.kind == M.P_FIGURE]
+
+
+def join_across_page(
+    last_text: M.Para, nxt: list[M.Run], joiner: Joiner, labels: list[str], stats: AssemblyStats
+) -> None:
+    """Continue ``last_text`` with the runs that open the next page.
+
+    The page markers in ``labels`` go where the page turned.
+    """
+    runs = last_text.runs
+    while runs and runs[-1].kind == M.R_TEXT and not runs[-1].cand and not runs[-1].text.strip():
+        runs.pop()
+    glue = ""
+    if runs and runs[-1].kind == M.R_TEXT and not runs[-1].cand:
+        before = runs[-1].text
+        after = joiner.join(before, _first_text(nxt))
+        if after.endswith(" ") and not before.endswith(" "):
+            runs[-1].text, glue = after.rstrip(" "), " "
+        else:
+            runs[-1].text = after
+    else:
+        glue = " "
+    if nxt and nxt[0].kind == M.R_TEXT and not nxt[0].cand:
+        nxt[0].text = nxt[0].text.lstrip()
+    # The page break sits where the page turned. If it turned inside a
+    # hyphenated word, the marker goes after that word rather than in the
+    # middle of it.
+    mid_word = (
+        not glue
+        and runs
+        and runs[-1].kind == M.R_TEXT
+        and runs[-1].text[-1:].isalpha()
+        and nxt
+        and nxt[0].kind == M.R_TEXT
+        and not nxt[0].cand
+        and nxt[0].text[:1].isalpha()
+    )
+    if mid_word:
+        head = re.match(r"[^\s—–]+", nxt[0].text).group(0)
+        first = nxt[0]
+        runs.append(M.Run(head, italic=first.italic, bold=first.bold, smallcaps=first.smallcaps))
+        first.text = first.text[len(head) :]
+    for lab in labels:
+        runs.append(M.Run(kind=M.R_PAGEBREAK, ref=lab))
+        stats.page_breaks += 1
+    if glue:
+        runs.append(M.Run(glue))
+    runs.extend(nxt)
+    stats.page_joins += 1
+
+
+# ---- scanned pages -----------------------------------------------------------------
+
+_OPENS_LOWER = re.compile(r"^[^A-Za-zÀ-ɏ0-9]*[a-zà-ɏ]")
+
+
+def _ocr_column(blocks: list[M.Block]) -> tuple[float, float]:
+    """Left and right edge of the text column on a scanned page.
+
+    Taken from the fullest paragraphs: a short block may be a quotation, a
+    heading or the last line of a chapter.
+    """
+    texts = [b for b in blocks if b.lines and b.kind in (M.TEXT, M.LIST, M.OTHER)]
+    if not texts:
+        return 0.0, 1e9
+    long = [b for b in texts if sum(len(ln.text) for ln in b.lines) >= 300] or texts
+    return min(b.bbox[0] for b in long), max(b.bbox[2] for b in long)
+
+
+def continues_sentence(prev: M.Para, nxt_text: str) -> bool:
+    """Is the text that opens a page the rest of the paragraph before it?
+
+    Without line geometry the words decide: the first half lacks a full
+    stop, or was cut at a hyphen, and the second half does not start a new
+    sentence.
+    """
+    text = prev.plain.rstrip()
+    if len(text) < 40 or ends_sentence(prev) or text.endswith(":"):
+        return False
+    return bool(_OPENS_LOWER.match(nxt_text)) or text.endswith(("-", ",", ";"))
+
+
+def ocr_block_paras(
+    b: M.Block,
+    sec: M.Section,
+    column: tuple[float, float],
+    page_width: float,
+    joiner: Joiner,
+    stats: AssemblyStats,
+) -> list[M.Para]:
+    """Paragraphs of one block of a scanned page.
+
+    Font data does not exist here. Marker's label says what is a heading or
+    a caption, and how far the block is inset from the column says what is a
+    quotation. A paragraph that arrived in several lines is verse.
+    """
+    groups: list[list[M.Line]] = []
+    for ln in b.lines:
+        if ln.starts_para or not groups:
+            groups.append([ln])
+        else:
+            groups[-1].append(ln)
+
+    em = page_width / 36.0  # about one em of body type on a book page
+    inset_left = b.bbox[0] - column[0]
+    inset_right = column[1] - b.bbox[2]
+    out: list[M.Para] = []
+    for lines in groups:
+        base = dict(page=b.page, block_ids=[b.id], size=lines[0].size, x0=b.bbox[0], y0=lines[0].y0)
+        if b.kind == M.HEADING and sec.title != "Title Page":
+            runs = lines_to_runs(lines, joiner)
+            for r in runs:
+                r.bold = False
+            out.append(M.Para(M.P_HEADING, runs, level=min(max(b.level, 2), 4), **base))
+            stats.headings += 1
+            continue
+        if b.kind == M.CAPTION:
+            out.append(M.Para(M.P_CAPTION, lines_to_runs(lines, joiner), **base))
+            continue
+        if sec.role == M.INDEX:
+            for ln in lines:
+                out.append(M.Para(M.P_PARA, line_runs(ln), cls="ix0", **base))
+                stats.paragraphs += 1
+            continue
+        if len(lines) > 1:
+            # the line breaks are part of the text
+            runs: list[M.Run] = []
+            for i, ln in enumerate(lines):
+                if i:
+                    runs.append(M.Run(kind=M.R_BREAK))
+                runs.extend(line_runs(ln))
+            out.append(M.Para(M.P_VERSE, runs, inset=inset_left, **base))
+            stats.verse += 1
+            stats.paragraphs += 1
+            continue
+        para = M.Para(M.P_PARA, line_runs(lines[0]), inset=inset_left, indent=True, **base)
+        deep = inset_left >= 2.2 * em
+        both = inset_left >= 1.2 * em and inset_right >= 0.6 * em
+        if sec.role != M.BIBLIO and len(para.text) >= 60 and (deep or both):
+            para.kind = M.P_QUOTE
+            stats.quotes += 1
+        out.append(para)
+        stats.paragraphs += 1
+    return out
 
 
 def _lines_size(lines: list[M.Line]) -> float:

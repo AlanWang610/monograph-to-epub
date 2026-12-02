@@ -1,7 +1,7 @@
 [project]
 name = "m2e"
 version = "0.1.0"
-description = "Convert born-digital monograph PDFs into EPUB 3 reading copies for a Kobo."
+description = "Convert monograph PDFs, born-digital or scanned, into EPUB 3 reading copies for a Kobo."
 readme = "README.md"
 requires-python = ">=3.12"
 dependencies = [
@@ -12,6 +12,10 @@ dependencies = [
     "pypandoc-binary>=1.17",
     "epubcheck>=5.4.0",
 ]
+
+[project.optional-dependencies]
+# --ocr modal: read scanned books on a Modal GPU instead of this machine's
+modal = ["modal>=1.0"]
 
 [project.scripts]
 m2e = "m2e.cli:app"

@@ -20,6 +20,9 @@ from m2e.stage2.structure import _WORD_NUM, Structure, family, norm
 
 _NOTE_START = re.compile(r"^\s*(\d{1,3})(?:\.\s*|\s+)(?=\S)")
 _LEAD_NUMBER = re.compile(r"^\s*\d{1,3}\.?\s*")
+# A number as OCR may misread it: 1 comes back as I, l or |, and 0 as O.
+_OCR_NUMBER = re.compile(r"^\s*([0-9IlO|o]{1,3})(?:\.\s*|\s+)(?=\S)")
+_OCR_DIGITS = str.maketrans("IlO|o", "11010")
 _INLINE = re.compile(r"(?<=[A-Za-zÀ-ɏ.,;:!?”’)\]])(\d{1,3})(?=$|[\s—–)\]”’,.;:])")
 _NOTES_TO = re.compile(r"^notes?\s+to\s+(the\s+)?", re.I)
 _GROUP_NUM = re.compile(rf"^(?:chapter\s+)?(\d{{1,2}}|{'|'.join(_WORD_NUM)})\b", re.I)
@@ -38,6 +41,7 @@ class GroupReport:
     weak_links: int = 0
     first_page: int = 0
     unnumbered: int = 0  # notes printed without a number, kept without a link
+    runs: int = 1  # how many times the numbering starts at 1 in this section
 
 
 @dataclass
@@ -52,6 +56,20 @@ class NotesResult:
 
 
 # ---- parsing the notes section ------------------------------------------------
+
+
+def ocr_number(text: str, expected: int) -> int:
+    """``expected`` if the text opens with it as OCR misreads it, else 0.
+
+    "II See the ledger" is note 11 when note 10 came just before. The misread
+    form is accepted only for the one number that is due next, so a sentence
+    that opens with the word "I" is never taken for note 1 out of turn.
+    """
+    m = _OCR_NUMBER.match(text)
+    if not m or m.group(1).isdigit():
+        return 0
+    token = m.group(1).translate(_OCR_DIGITS)
+    return expected if token.isdigit() and int(token) == expected else 0
 
 
 def _letter_style(ln: M.Line) -> tuple[str, float] | None:
@@ -72,6 +90,8 @@ def _letter_style(ln: M.Line) -> tuple[str, float] | None:
 
 
 def _is_heading_line(ln: M.Line, block: M.Block, body_key: tuple[str, float]) -> bool:
+    if ln.ocr:
+        return block.kind == M.HEADING  # no font data: Marker's label decides
     style = _letter_style(ln)
     if style is None:
         return False  # digits and punctuation only: never a heading
@@ -153,7 +173,8 @@ def parse_note_rows(rows: list[tuple[M.Line, M.Block]], joiner: Joiner) -> list[
             if cur_lines is not None and groups:
                 runs = tidy(lines_to_runs(cur_lines, joiner))
                 if runs and runs[0].kind == M.R_TEXT:
-                    runs[0].text = _LEAD_NUMBER.sub("", runs[0].text, count=1)
+                    lead = _LEAD_NUMBER if _LEAD_NUMBER.match(runs[0].text) else _OCR_NUMBER
+                    runs[0].text = lead.sub("", runs[0].text, count=1)
                 for r in runs:
                     r.cand = 0
                 runs = tidy(runs)
@@ -171,6 +192,9 @@ def parse_note_rows(rows: list[tuple[M.Line, M.Block]], joiner: Joiner) -> list[
                 continue
             m = _NOTE_START.match(text)
             n = int(m.group(1)) if m else 0
+            if not m and ln.ocr and cur_num >= 1:
+                n = ocr_number(text, cur_num + 1)
+                m = _OCR_NUMBER.match(text) if n else None
             # a page with too few lines to show its margin cannot be tested
             at_start = side == 0 or ln.page not in cont_x or side * rel(ln) >= 3
             new_group = False
@@ -389,6 +413,95 @@ def detach_chapter_notes(
     return found
 
 
+# ---- footnotes at the foot of each page, on scanned pages -------------------------
+
+
+# How far a footnote's number may run ahead of the one before it. A footnote
+# that the vision model labelled as body text leaves a hole in the sequence.
+FOOTNOTE_SKIP = 8
+
+
+def _footnote_number(ln: M.Line) -> int:
+    """The number a footnote opens with: "12. Text", "12 Text" or a raised 12."""
+    spans = [sp for sp in ln.spans if sp.text.strip()]
+    if spans and spans[0].sup and spans[0].text.strip().isdigit():
+        return int(spans[0].text.strip())
+    return _note_number(ln.text)
+
+
+def is_footnote_style(ing: Ingested) -> bool:
+    """Do the scanned pages of this book carry their notes at the foot of the page?
+
+    The vision model labels footnotes. A few stray labels turn up in any
+    book; a footnote-style book has them on a good share of its pages.
+    """
+    ocr = [pg for pg in ing.pages if pg.ocr]
+    with_notes = sum(1 for pg in ocr if any(b.kind == M.FOOTNOTE and b.lines for b in pg.blocks))
+    return with_notes >= max(5, 0.1 * len(ocr))
+
+
+def _footnote(lines: list[M.Line], number: int, joiner: Joiner) -> M.Note:
+    runs = tidy(lines_to_runs(lines, joiner))
+    if number and runs and runs[0].kind == M.R_TEXT:
+        if runs[0].cand == number or runs[0].text.strip() == str(number):
+            runs.pop(0)  # the number was set as a raised figure
+        else:
+            lead = _LEAD_NUMBER if _LEAD_NUMBER.match(runs[0].text) else _OCR_NUMBER
+            runs[0].text = lead.sub("", runs[0].text, count=1)
+    for r in runs:
+        r.cand = 0
+    para = M.Para(M.P_PARA, tidy(runs), page=lines[0].page)
+    return M.Note(number=str(number) if number else "", paras=[para], page=lines[0].page)
+
+
+def detach_page_footnotes(
+    sections: list[M.Section], ing: Ingested, st: Structure, joiner: Joiner
+) -> dict[int, M.NoteGroup]:
+    """Lift footnotes out of the page flow of scanned pages, chapter by chapter.
+
+    A footnote starts at a paragraph that opens with the next number. A
+    paragraph without one continues the note before it, which is how a note
+    that runs over to the foot of the next page arrives. Numbers restart with
+    each chapter, so each chapter's footnotes form one group, linked exactly
+    as notes printed at the end of a chapter are.
+    """
+    found: dict[int, M.NoteGroup] = {}
+    for si, sec in enumerate(sections):
+        if sec.role not in _BODY_ROLES:
+            continue
+        notes: list[M.Note] = []
+        cur: list[M.Line] = []
+        cur_num = 0
+        taken: set[str] = set()
+        for pno in range(sec.start, sec.end + 1):
+            pg = ing.pages[pno]
+            if not pg.ocr:
+                continue
+            for b in pg.blocks:
+                if b.kind != M.FOOTNOTE or not b.lines or b.id in st.opener_ids:
+                    continue
+                taken.add(b.id)
+                for ln in b.lines:
+                    n = _footnote_number(ln) or ocr_number(ln.text, cur_num + 1)
+                    starts = bool(n) and (
+                        cur_num < n <= cur_num + FOOTNOTE_SKIP  # the next note, or a few on
+                        or (n == 1 and cur_num >= 2)  # numbering starts over
+                    )
+                    if starts:
+                        if cur:
+                            notes.append(_footnote(cur, cur_num, joiner))
+                        cur, cur_num = [], n
+                    cur.append(ln)
+        if cur:
+            notes.append(_footnote(cur, cur_num, joiner))
+        if any(note.number for note in notes):
+            for note in notes:
+                note.group = si
+            found[si] = M.NoteGroup(title="Notes", notes=notes, page=notes[0].page, section=si)
+            st.note_ids |= taken  # only now do the blocks leave the body
+    return found
+
+
 # ---- matching groups to sections ----------------------------------------------
 
 
@@ -530,10 +643,28 @@ def _best_chain(cands: list[_Cand], max_n: int) -> list[_Cand]:
     return chain[::-1]
 
 
+def _numbering_runs(notes: list[M.Note]) -> list[list[M.Note]]:
+    """The numbered notes, split wherever the numbers start over."""
+    runs: list[list[M.Note]] = []
+    prev = 0
+    for note in notes:
+        if not note.number.isdigit():
+            continue
+        n = int(note.number)
+        if not runs or n <= prev:
+            runs.append([])
+        runs[-1].append(note)
+        prev = n
+    return runs
+
+
 def link_section(sec: M.Section, sec_index: int, group: M.NoteGroup) -> GroupReport:
-    numbers = [int(n.number) for n in group.notes if n.number.isdigit()]
-    max_n = max(numbers, default=0)
-    by_number = {int(n.number): n for n in group.notes if n.number.isdigit()}
+    """Link the notes of one group to the markers in its section.
+
+    Numbers normally run 1 to N once. Where they start over inside a
+    section (an epilogue that the structure did not split off), each run of
+    numbers is linked in turn, to markers that come after the run before it.
+    """
     rep = GroupReport(
         title=group.title,
         section=sec.title,
@@ -541,48 +672,72 @@ def link_section(sec: M.Section, sec_index: int, group: M.NoteGroup) -> GroupRep
         linked=0,
         first_page=group.page,
     )
-    expect = list(range(1, len(numbers) + 1))
-    if numbers != expect:
-        missing = sorted(set(range(1, max_n + 1)) - set(numbers))
-        dupes = sorted(n for n, c in Counter(numbers).items() if c > 1)
-        rep.number_gaps = [f"missing {m}" for m in missing] + [f"repeated {d}" for d in dupes]
-
     for k, note in enumerate(group.notes):
-        # a symbol is not a valid id
-        note.id = f"n{sec_index}-{note.number}" if note.number.isdigit() else f"n{sec_index}-u{k}"
+        if not note.number.isdigit():
+            note.id = f"n{sec_index}-u{k}"  # a symbol is not a valid id
+    runs = _numbering_runs(group.notes)
+    last_ref: M.Run | None = None
+    last_para = -1
+    for ri, notes in enumerate(runs):
+        numbers = [int(n.number) for n in notes]
+        max_n = max(numbers, default=0)
+        by_number = {int(n.number): n for n in notes}
+        if numbers != list(range(1, len(numbers) + 1)):
+            missing = sorted(set(range(1, max_n + 1)) - set(numbers))
+            dupes = sorted(n for n, c in Counter(numbers).items() if c > 1)
+            rep.number_gaps += [f"missing {m}" for m in missing] + [f"repeated {d}" for d in dupes]
+        for note in notes:
+            note.id = (
+                f"n{sec_index}-{note.number}" if ri == 0 else f"n{sec_index}-r{ri}-{note.number}"
+            )
 
-    cands = _strong_candidates(sec)
-    chain = _best_chain(cands, max_n)
-    if len({c.value for c in chain}) < len(by_number):
-        chain = _best_chain(cands + _inline_candidates(sec, max_n), max_n)
+        # markers of this run come after the last marker of the run before
+        floor = (-1, -1)
+        if last_ref is not None:
+            floor = (last_para, sec.paras[last_para].runs.index(last_ref))
 
-    # apply, from the back of each paragraph so offsets stay valid
-    for c in sorted(chain, key=lambda c: (c.para, c.run, c.start), reverse=True):
-        note = by_number.get(c.value)
-        if note is None or note.linked:
-            continue
-        para = sec.paras[c.para]
-        run = para.runs[c.run]
-        ref = M.Run(str(c.value), kind=M.R_NOTEREF, ref=note.id, sup=True)
-        if c.whole:
-            para.runs[c.run] = ref
-            rep.weak_links += c.strength < STRONG
-        else:
-            before, after = run.text[: c.start], run.text[c.end :]
-            pieces = []
-            if before:
-                pieces.append(
-                    M.Run(before, italic=run.italic, bold=run.bold, smallcaps=run.smallcaps)
-                )
-            pieces.append(ref)
-            if after:
-                pieces.append(
-                    M.Run(after, italic=run.italic, bold=run.bold, smallcaps=run.smallcaps)
-                )
-            para.runs[c.run : c.run + 1] = pieces
-            rep.weak_links += 1
-        note.linked = True
-        rep.linked += 1
+        def later(c: _Cand, floor=floor) -> bool:
+            return (c.para, c.run) > floor
+
+        cands = [c for c in _strong_candidates(sec) if later(c)]
+        chain = _best_chain(cands, max_n)
+        if len({c.value for c in chain}) < len(by_number):
+            inline = [c for c in _inline_candidates(sec, max_n) if later(c)]
+            chain = _best_chain(cands + inline, max_n)
+
+        # apply, from the back of each paragraph so offsets stay valid
+        run_last: tuple[M.Run, int] | None = None
+        for c in sorted(chain, key=lambda c: (c.para, c.run, c.start), reverse=True):
+            note = by_number.get(c.value)
+            if note is None or note.linked:
+                continue
+            para = sec.paras[c.para]
+            run = para.runs[c.run]
+            ref = M.Run(str(c.value), kind=M.R_NOTEREF, ref=note.id, sup=True)
+            if c.whole:
+                para.runs[c.run] = ref
+                rep.weak_links += c.strength < STRONG
+            else:
+                before, after = run.text[: c.start], run.text[c.end :]
+                pieces = []
+                if before:
+                    pieces.append(
+                        M.Run(before, italic=run.italic, bold=run.bold, smallcaps=run.smallcaps)
+                    )
+                pieces.append(ref)
+                if after:
+                    pieces.append(
+                        M.Run(after, italic=run.italic, bold=run.bold, smallcaps=run.smallcaps)
+                    )
+                para.runs[c.run : c.run + 1] = pieces
+                rep.weak_links += 1
+            note.linked = True
+            rep.linked += 1
+            if run_last is None:
+                run_last = (ref, c.para)  # applied back to front: this is the run's last marker
+        if run_last is not None:
+            last_ref, last_para = run_last
+    rep.runs = max(len(runs), 1)
     rep.missing_markers = [n.number for n in group.notes if not n.linked and n.number.isdigit()]
     rep.unnumbered = sum(1 for n in group.notes if not n.number.isdigit())
     sec.notes = list(group.notes)

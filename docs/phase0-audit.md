@@ -83,10 +83,132 @@ None of these were anticipated in scope.md.
 | A note marker inside a Markdown heading | Breaks the navigation: pandoc copies heading content into it. Such a heading is written as raw HTML |
 | EPUBCheck | 0 errors and 0 warnings on all four books |
 
+## Scanned books: second spike, 1 December 2026
+
+Scope.md brought scanned books into scope and left one question open: can
+Marker's vision model run where the pipeline needs it. Five scans were added
+to the corpus. Four are from a scanning service, with a page image on every
+page under an OCR text layer. The fifth has a text layer drawn over the page
+images.
+
+### What the source code says
+
+Read from `marker-pdf` 2.2.1 and `surya-ocr` 0.24.0 before running anything.
+
+| Question | Finding | Consequence |
+| --- | --- | --- |
+| Does `fast` mode keep superscripts and italics? | No. Its OCR output is escaped plain text; the only markup it adds is for mathematics. | It cannot link notes. Kept as an offline fallback only. |
+| What does the vision model return? | HTML per block, with `<sup>`, `<i>`, `<b>` and `<br>`, and a label per block that includes Footnote, Page-Header, Page-Footer, Section-Header and Table-Of-Contents. | The text source for scanned pages. |
+| Is there line geometry? | No. An OCR block has a box and HTML. Marker's continuation flag is never set on it, because the flag is computed from lines. | Stage 2 works from block boxes and the words on scanned pages. |
+| How is the model server started? | Surya starts it: vLLM inside Docker on an NVIDIA GPU, llama.cpp otherwise. | Docker is not available in a Modal GPU container. |
+| Can Marker use a server that is already running? | Yes. `SURYA_INFERENCE_URL` attaches to it, provided it serves a model named `datalab-to/surya-ocr-2.5`. | The answer to scope.md's blocking unknown: start the server in the same container and attach. |
+
+### What running it showed
+
+Machine: the same laptop, which has an NVIDIA GPU with 8 GB of memory that
+scope.md did not count. Twenty pages of one scan, pages 40 to 59.
+
+| Server | Start-up | 20 pages | GPU memory | Notes |
+| --- | ---: | ---: | ---: | --- |
+| llama.cpp, 3 parallel slots | 6 s | 68 s | 2.1 GB | A 650 MB download, no daemon |
+| llama.cpp, 8 parallel slots | 6 s | 51 s | 3.0 GB | Output identical to the 3-slot run |
+| vLLM 0.25.1 in Docker | 250 s | 50 s | 6.7 GB | A 28 GB image, and Docker must be running |
+
+The two servers gave the same text: 100 of 103 blocks identical, the same 53
+superscript note markers. The GPU is the limit in both. llama.cpp is the
+local backend. A whole book of 236 pages took 694 seconds, 0.34 pages a
+second.
+
+| Finding | Handling |
+| --- | --- |
+| Surya's own launcher for llama.cpp calls `os.waitpid` with `os.WNOHANG`, which does not exist on Windows, and fails | The pipeline starts `llama-server` itself and attaches Marker by URL |
+| Page numbers in Marker's ids stay those of the PDF when a page range is converted | A long scan is sent 50 pages at a time; each chunk is cached and they are merged by page number |
+| Each Text block is one paragraph. Prose has no `<br>` and no line-end hyphens | One line per paragraph in stage 2. `<br>` is kept as a line break: it marks verse |
+| A running head and its page number are two separate Page-Header blocks | Each is read on its own; a number alone is a page number, not a running head |
+| A lone 1 in display type or in a column of page numbers comes back as I, i or l | A chapter's number is taken from its Contents entry when the words agree. A page number i after the front matter has passed page i is read as 1 |
+| Page labels from the scanning service cover the arabic pages only | Roman numbers for the front matter are filled in from its OCRed folios |
+| A few OCRed folios disagree with the labels, each a misread figure | Not counted as a wrong page number on a scan while they stay under 5% |
+| A title set on two lines has `<br>` inside its heading | Folded to a space in headings |
+
+### On Modal
+
+The app in `src/m2e/modal_app.py` starts `vllm serve` in the container and
+runs Marker beside it. One scanned book, 236 pages, was sent from an empty
+cache.
+
+| Measure | Value |
+| --- | --- |
+| GPU | One L40S, at most one container |
+| Cold start to first result | About four and a half minutes: image, weights, model compile |
+| A chunk of 50 pages, four chunks at once | 43 to 69 seconds each |
+| Ten pages on a warm container | 13 seconds |
+| The whole book, wall clock, from cold | 415 to 447 seconds |
+
+| Finding | Handling |
+| --- | --- |
+| vLLM installed from PyPI brings a later `transformers`, whose image processor rejects the size arguments Surya's launcher passes. The server exits at start-up | Dependencies are resolved as of the day after that vLLM release, which is what its Docker image was built with |
+| With four chunks running at once, the same three pages came back with no blocks, twice. Each reads without trouble by itself | Any page that has ink but no text is read again by itself. This runs on both backends |
+| A blank page has no entry in the result here, and an empty entry from llama.cpp | Both are treated as an empty page |
+| The two engines differ slightly: 177 of 233 pages are identical block for block | Expected of two builds of one model. Both link 394 of 394 notes in this book |
+
+### `fast` mode, tried anyway
+
+Marker's CPU OCR reads ordinary pages at about a page a second on this
+machine, but raises an exception on some pages that hold no text, which fails
+the whole run. The pipeline splits a failing chunk until it finds those pages
+and leaves them empty. The same book then took 25 minutes and linked 105 of
+the 193 notes it found, against 394 of 394. It stays a last resort.
+
+### The five scanned books
+
+All converted on the laptop GPU, at 0.2 to 0.35 pages a second: 10 to 24
+minutes a book, once. Every book passes EPUBCheck with no errors.
+
+| Book | Pages | Notes | Linked | What the report flags |
+| --- | ---: | --- | ---: | --- |
+| `vang-hmong-america` | 236 | 394, at the back | 394 | Nothing |
+| `lowe-immigrant-acts` | 270 | 243, at the back | 242 | One marker the OCR did not read |
+| `matsumoto-farming-the-home-place` | 288 | 437, at the foot of the page | 437 | Three footnotes the model did not label as footnotes; their markers stay plain superscripts |
+| `wong-the-chinese-in-silicon` | 284 | None | | A few superscripts that are not note markers |
+| `yamada-camp-notes-and-other` | 180 | None | | Page numbers start over: two books in one volume, each with its own Contents |
+
+`matsumoto-farming-the-home-place` is the corpus's first footnote-style book.
+Its footnotes are numbered by chapter, so each chapter's footnotes are
+gathered into one group and linked by the same code that links notes printed
+at the end of a chapter. A footnote paragraph with no number continues the
+note before it, which is how a note that runs on to the next page arrives.
+
+`yamada-camp-notes-and-other` is poetry. The vision model puts `<br>` between
+the lines of a stanza and none inside prose, so 314 passages keep their lines.
+
+## Books in parts
+
+One sample: 26 born-digital PDFs from a publisher's platform, one per
+chapter.
+
+| Finding | Handling |
+| --- | --- |
+| No cover sheets and no download stamps on this platform | Both are handled, and tested on synthetic parts only |
+| The printed page numbers jump by two between some chapters: part-title pages are not supplied | A gap of one or two pages is noted. A larger one is flagged as a possibly missing part, named from the Contents page |
+| The crop box of every page reaches outside its media box. Marker measures from the crop box, PyMuPDF from the part of it on the media, so every block sat 24 points off its text | Marker's coordinates are realigned in ingest when the two page sizes differ |
+| Loading the models once per part would cost five minutes for 26 parts | All parts not yet cached go through one Marker run; each result is still cached under its own PDF's hash |
+| Chapter openers carry the chapter's authors under its title | The byline is split from the title when it is a line of names that stands alone in the Contents |
+| Notes are printed at the end of each chapter, and marked by bare digits | Lifted out of the body and linked like back-of-book notes |
+| A note is cited inside a passage that Marker labels a table, which is kept as an image | Such notes are linked from a line under the image |
+
+Two edited volumes that arrived as single PDFs have the same chapter-end
+notes. Their publisher sets figures in a font of their own, so a note line
+holding mostly page numbers looked like a heading set in another face. A
+line's style is now judged by its letters.
+
 ## Still open
 
 - Device checks on the Kobo stock reader: note jumps and back-links, block
   display of `aside` and `section`, CJK and Vietnamese glyphs, highlights and
   search.
-- The accuracy of `fast` mode on CJK text is untested; no book needed it.
-- No footnote-style, verse or symbol-marked sample has been seen.
+- The accuracy of OCR on CJK text is untested; no scanned book held any.
+- No born-digital footnote-style book and no symbol-marked book has been seen.
+  Footnotes are found by the vision model's labels, which a born-digital page
+  does not get.
+- Character error rate on scanned pages has not been sampled by hand, and no
+  note links have been checked by hand against the PDFs.

@@ -60,6 +60,10 @@ class Line:
     # True when the line was read from the raw glyphs because the PDF's
     # tagging hid it; such a line carries no soft-hyphen hints.
     loose: bool = False
+    # True for a line built from OCR output. It stands for a whole paragraph,
+    # or one line of verse, and its box is made up from the block's box.
+    ocr: bool = False
+    starts_para: bool = False  # OCR only: first line of a paragraph in its block
 
     @property
     def text(self) -> str:

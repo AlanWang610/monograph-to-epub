@@ -1,10 +1,10 @@
 """Read-only profiling of a PDF with PyMuPDF.
 
 The profile answers the questions the pipeline has to settle before any
-conversion: is this file in scope (born-digital, unencrypted), what structure
-does it carry (bookmarks, page labels, metadata), and which text-layer quirks
-will the later stages have to repair (marker encoding, hyphen encoding,
-garbled characters).
+conversion: is this file in scope (unencrypted, one book page per sheet), is
+it born-digital or scanned, what structure does it carry (bookmarks, page
+labels, metadata), and which text-layer quirks will the later stages have to
+repair (marker encoding, hyphen encoding, garbled characters).
 """
 
 from __future__ import annotations
@@ -94,9 +94,11 @@ class PdfProfile:
     page_width: float
     page_height: float
 
-    # scope guards
-    scanned_pages: int = 0  # full-page image under an invisible text layer
+    # source: a page that is one image of the printed page is a scanned page,
+    # whether or not an OCR text layer comes with it
+    image_pages: list[int] = field(default_factory=list)
     textless_pages: int = 0
+    wide_pages: int = 0  # pages much wider than tall: two book pages per sheet
 
     # typography
     body_font: str = ""
@@ -136,7 +138,12 @@ class PdfProfile:
         return sum(1 for x in self.page_labels if x) > self.page_count // 2
 
     @property
+    def scanned_pages(self) -> int:
+        return len(self.image_pages)
+
+    @property
     def is_scanned(self) -> bool:
+        """Most pages are images of the printed page."""
         return self.page_count > 0 and self.scanned_pages > 0.5 * self.page_count
 
     @property
@@ -174,15 +181,10 @@ class PdfProfile:
     def check_in_scope(self) -> None:
         if self.encrypted:
             raise OutOfScopeError("PDF is encrypted (DRM or password). Out of scope.")
-        if self.is_scanned:
+        if self.is_scanned and self.wide_pages > 0.5 * self.page_count:
             raise OutOfScopeError(
-                f"{self.scanned_pages} of {self.page_count} pages are page images under "
-                "an invisible OCR text layer. Scanned PDFs are out of scope."
-            )
-        if self.textless_pages > 0.5 * self.page_count:
-            raise OutOfScopeError(
-                f"{self.textless_pages} of {self.page_count} pages have no text layer. "
-                "Image-only PDFs are out of scope."
+                f"{self.wide_pages} of {self.page_count} pages are wider than tall: a scan "
+                "with two book pages per sheet. Out of scope."
             )
 
     def to_dict(self) -> dict:
@@ -190,6 +192,7 @@ class PdfProfile:
         d.update(
             has_bookmarks=self.has_bookmarks,
             has_page_labels=self.has_page_labels,
+            scanned_pages=self.scanned_pages,
             is_scanned=self.is_scanned,
             marker_encoding=self.marker_encoding,
             hyphen_encoding=self.hyphen_encoding,
@@ -197,22 +200,23 @@ class PdfProfile:
         return d
 
 
-def _page_is_scan(page: pymupdf.Page) -> bool:
-    """A full-page image with only invisible (render mode 3) text on top."""
+IMAGE_PAGE_COVERAGE = 0.85
+
+
+def is_image_page(page: pymupdf.Page) -> bool:
+    """One image covers nearly the whole page: a scan of the printed page.
+
+    Whether text can be selected says nothing: a scan usually carries an OCR
+    layer, invisible or drawn over the image.
+    """
     area = page.rect.width * page.rect.height
     if area <= 0:
         return False
-    covered = 0.0
     for im in page.get_image_info():
         r = pymupdf.Rect(im["bbox"]) & page.rect
-        covered = max(covered, r.get_area() / area)
-    if covered < 0.85:
-        return False
-    trace = page.get_texttrace()
-    if not trace:
-        return True
-    visible = sum(1 for s in trace if s.get("type") != 3 and s.get("opacity", 1) > 0)
-    return visible < 0.1 * len(trace)
+        if r.get_area() / area >= IMAGE_PAGE_COVERAGE:
+            return True
+    return False
 
 
 def probe(path: str | Path) -> PdfProfile:
@@ -249,8 +253,10 @@ def probe(path: str | Path) -> PdfProfile:
         flags = pymupdf.TEXTFLAGS_DICT & ~pymupdf.TEXT_PRESERVE_IMAGES
         for pno in range(n):
             page = doc[pno]
-            if _page_is_scan(page):
-                prof.scanned_pages += 1
+            if is_image_page(page):
+                prof.image_pages.append(pno)
+            if page.rect.width > 1.15 * page.rect.height:
+                prof.wide_pages += 1
             page_chars = 0
             page_cjk = 0
             page_garbled = 0
@@ -320,7 +326,8 @@ def format_profile(p: PdfProfile) -> str:
         f"author          {p.metadata.get('author', '—')}",
         f"producer        {p.metadata.get('producer', '—')}",
         f"encrypted       {'yes' if p.encrypted else 'no'}",
-        f"scanned pages   {p.scanned_pages}",
+        f"source          {'scanned' if p.is_scanned else 'born-digital'}"
+        f"  ({p.scanned_pages} of {p.page_count} pages are page images)",
         f"bookmarks       {len(p.bookmarks)}"
         + (f"  (levels {sorted({b.level for b in p.bookmarks})})" if p.bookmarks else ""),
         f"page labels     {labelled}/{p.page_count}"

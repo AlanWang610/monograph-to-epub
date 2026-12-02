@@ -48,6 +48,9 @@ p {
 
 p.ni { text-indent: 0; }
 p.table-notes { text-indent: 0; text-align: center; margin: 0 0 1em; }
+/* verse: a wrapped line hangs under its first word */
+p.verse { text-indent: -1.5em; padding-left: 1.5em; margin: 0.8em 0 0.8em 1em; text-align: left; }
+p.ocr-note { text-indent: 0; font-size: 0.85em; font-style: italic; margin: 2em 0 0; }
 p.byline { text-indent: 0; font-style: italic; margin: 0 0 1.5em; }
 
 blockquote {

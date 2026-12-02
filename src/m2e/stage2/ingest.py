@@ -1,9 +1,12 @@
 """Ingest: one ordered block stream per book.
 
-Marker supplies block boundaries, block types and reading order. Each block
-is then filled with the PDF's own text lines that fall inside its polygon.
-Lines that no Marker block claims become blocks of their own, so no text is
-silently dropped.
+Marker supplies block boundaries, block types and reading order. On a
+born-digital page each block is then filled with the PDF's own text lines
+that fall inside its polygon. Lines that no Marker block claims become
+blocks of their own, so no text is silently dropped.
+
+On a scanned page there is no text layer to trust. The text of each block
+is what Marker's OCR read, taken from the block's HTML.
 """
 
 from __future__ import annotations
@@ -15,6 +18,7 @@ import pymupdf
 
 from m2e import model as M
 from m2e.pdftext import merge_visual_lines, page_lines
+from m2e.stage2.ocrtext import block_lines
 
 _KIND = {
     "Text": M.TEXT,
@@ -44,6 +48,7 @@ class PageData:
     blocks: list[M.Block] = field(default_factory=list)
     orphan_lines: int = 0
     multi_column: bool = False
+    ocr: bool = False  # the text came from OCR, not from the PDF's text layer
 
 
 @dataclass
@@ -54,6 +59,7 @@ class Ingested:
     hidden_lines: int = 0  # lines the PDF's tagging hid from normal extraction
     hidden_pages: list[int] = field(default_factory=list)
     shifted_pages: int = 0  # pages where Marker's coordinates had to be realigned
+    ocr_pages: int = 0
 
     def blocks(self):
         for pg in self.pages:
@@ -170,7 +176,9 @@ def _orphan_blocks(orphans: list[M.Line], page: int, start: int) -> list[M.Block
     return out
 
 
-def ingest(marker_json: dict, doc: pymupdf.Document) -> Ingested:
+def ingest(marker_json: dict, doc: pymupdf.Document, ocr_pages: set[int] | None = None) -> Ingested:
+    """Build the block stream. ``ocr_pages`` are the pages whose text is OCR."""
+    ocr_pages = ocr_pages or set()
     by_page: dict[int, dict] = {}
     for node in marker_json.get("children", []):
         try:
@@ -183,10 +191,6 @@ def ingest(marker_json: dict, doc: pymupdf.Document) -> Ingested:
     for pno in range(doc.page_count):
         page = doc[pno]
         pd = PageData(index=pno, width=page.rect.width, height=page.rect.height)
-        pd.lines, hidden = page_lines(page)
-        if hidden:
-            result.hidden_lines += hidden
-            result.hidden_pages.append(pno)
         blocks: list[M.Block] = []
         node = by_page.get(pno) or {}
         shift = marker_shift(page, node)
@@ -196,6 +200,23 @@ def ingest(marker_json: dict, doc: pymupdf.Document) -> Ingested:
             _leaf_blocks(child, pno, blocks, shift)
         result.marker_blocks += len(blocks)
 
+        if pno in ocr_pages:
+            # Marker's blocks, in Marker's order, with the text its OCR read.
+            # A table keeps no text: it is cropped from the page as an image.
+            pd.ocr = True
+            result.ocr_pages += 1
+            for b in blocks:
+                if b.kind not in (M.FIGURE, M.TABLE):
+                    b.lines = block_lines(b)
+            pd.blocks = [b for b in blocks if b.lines or b.kind in (M.FIGURE, M.TABLE)]
+            pd.lines = [ln for b in pd.blocks for ln in b.lines]
+            result.pages.append(pd)
+            continue
+
+        pd.lines, hidden = page_lines(page)
+        if hidden:
+            result.hidden_lines += hidden
+            result.hidden_pages.append(pno)
         orphans = _assign(pd.lines, blocks)
         pd.orphan_lines = len(orphans)
         result.orphan_lines += len(orphans)

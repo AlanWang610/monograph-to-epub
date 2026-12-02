@@ -180,8 +180,8 @@ def test_metadata_from_file_names():
 # ---- scope guards -----------------------------------------------------------------
 
 
-def test_scanned_pdf_is_rejected(tmp_path):
-    """Page images under an invisible OCR layer are out of scope."""
+def test_scanned_pdf_is_recognised(tmp_path):
+    """Page images under an invisible OCR layer are a scan, whatever can be selected."""
     doc = pymupdf.open()
     pix = pymupdf.Pixmap(pymupdf.csGRAY, pymupdf.IRect(0, 0, 60, 90))
     pix.clear_with(200)
@@ -199,6 +199,16 @@ def test_scanned_pdf_is_rejected(tmp_path):
     doc.save(path)
     profile = probe(path)
     assert profile.is_scanned
+    assert profile.image_pages == [0, 1, 2, 3]
+    profile.check_in_scope()  # scans are converted, by OCR
+
+
+def test_two_pages_per_sheet_is_out_of_scope(tmp_path):
+    from synth import endnote_book
+
+    path = endnote_book().save_scan(tmp_path / "spread.pdf", two_up=True)
+    profile = probe(path)
+    assert profile.is_scanned and profile.wide_pages == profile.page_count
     with pytest.raises(OutOfScopeError):
         profile.check_in_scope()
 
