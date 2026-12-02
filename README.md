@@ -64,9 +64,18 @@ Each book gets a folder under `work/out/<slug>/`:
 
 | File | Contents |
 | --- | --- |
-| `book.epub` | The EPUB to load on the Kobo |
+| `Author - Title.epub` | The EPUB to load on the Kobo |
 | `book.report.md` | Invariant results, notes per chapter, statistics |
 | `book.report.json` | The same, plus section list and hyphenation samples |
+
+The EPUB is named after its book, as in `Ada Lovelace - The Harbor
+Ledgers.epub`: the author, a dash, and the main title without its subtitle.
+Two authors are both named; of three or more, the first is followed by
+"et al.". The author comes from the override file, then the PDF's metadata,
+then the cataloguing data on the copyright page, then the file name. The
+title comes from the same places, the copyright page apart. Names in
+catalogue order ("Lovelace, Ada, 1815-1852") are put in reading order, and a
+title in catalogue style is given its capitals.
 
 A book that fails a hard invariant produces a report and no EPUB. `--force`
 writes the EPUB anyway. `--hide-page-numbers` keeps the page anchors but does

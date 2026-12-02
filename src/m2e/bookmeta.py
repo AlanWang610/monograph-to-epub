@@ -28,7 +28,11 @@ Everything in it is optional::
     ignore_superscripts: ["Chapter 2: 2"]   # superscripts that are not note markers
 
 Without an override file the metadata comes from the PDF's own metadata,
-then from its copyright page, then from the file name.
+then from its copyright page, then from the file name. The copyright page
+gives the ISBN, the year, the publisher and, from its cataloguing data, the
+authors or editors.
+
+The EPUB is named from the result: "Author - Title.epub".
 """
 
 from __future__ import annotations
@@ -81,23 +85,151 @@ def slugify(text: str, max_words: int = 6) -> str:
     return "-".join(words[:max_words]) or "book"
 
 
-_LIFE_DATES = re.compile(r",?\s*(?:b\.\s*)?[0-9]{4}\s*-\s*(?:[0-9]{4})?\s*$")
+_LIFE_DATES = re.compile(r",?\s*(?:b\.\s*)?[0-9]{4}\s*[-–—]\s*(?:[0-9]{4})?\s*$")
 
 
 _BRACED_NAME = re.compile(r"^(.+?)\{([^}]+)\}\(([0-9]{4}),\s*([^)]+)\)")
 _PLACEHOLDERS = frozenset(
     {"sometitle", "someauthor", "untitled", "unknown", "title", "author", "none", "null"}
 )
+_ROLES = "editors?|eds?|authors?|translators?|trans|compilers?"
+_ROLE_TAG = re.compile(rf"\s*[\[(](?:{_ROLES})[.]?[\])]", re.I)  # "Ada Lovelace (editor)"
+# "Lovelace, Ada, editor." The short forms count only with their full stop:
+# "Lovelace, Ed" is a person called Ed.
+_ROLE_TAIL = re.compile(
+    r",?\s+(?:(?:editors?|authors?|translators?|compilers?)[.]?|(?:eds?|trans)[.])\s*$", re.I
+)
+_NOT_AN_AUTHOR = re.compile(
+    r"\b(translator|illustrator|photographer|foreword|introduction|contributor|container of)\b",
+    re.I,
+)
+_LONE_INITIAL = re.compile(r"\b([A-Z])(?=\s+\S)")
+_PARTICLES = frozenset({"de", "del", "della", "di", "da", "la", "le", "van", "von", "bin", "al"})
+_CIP_NAMES = re.compile(r"Names:\s*(.{5,400}?)\s*(?:Title:|Other titles:|Description:)", re.S)
+# words a title leaves in lower case unless they open it
+_SMALL_WORDS = frozenset(
+    "a an the and but or nor for so yet as at by in of off on per to up via with from into "
+    "onto over de la van von".split()
+)
+_UNSAFE_IN_NAMES = re.compile(r'[<>:"/\\|?*\x00-\x1f]')
+MAX_NAME = 150  # characters in a file name, extension apart
 
 
 def tidy_author(name: str) -> str:
-    """A name as a library catalogue writes it, "Last, First, 1950-", in reading order."""
-    name = _LIFE_DATES.sub("", name.strip()).strip(" ,")
+    """One person's name in reading order.
+
+    A library catalogue writes "Last, First, 1950-, editor."; a file name
+    may write "First M_ Last (editor)". Both become "First M. Last".
+    """
+    name = name.replace(chr(0xAD), "")  # a soft hyphen left by the typesetter
+    name = _ROLE_TAG.sub("", name)
+    name = re.sub(r"(?<=\b[A-Z])_", ".", name)  # a full stop the file name could not hold
+    name = name.replace("_", " ").strip(" ,")
+    name = _ROLE_TAIL.sub("", name).strip(" ,")
+    name = _LIFE_DATES.sub("", name).strip(" ,")
+    name = _ROLE_TAIL.sub("", name).strip(" ,")
     if name.count(",") == 1:
         last, first = (x.strip() for x in name.split(","))
         if first and last:
             name = f"{first} {last}"
-    return name
+    name = _LONE_INITIAL.sub(r"\1.", name)  # "Ada J Lovelace": the initial lost its stop
+    return " ".join(name.split())
+
+
+def split_people(field: str) -> list[str]:
+    """The people named in one author field, each in reading order.
+
+    The field may hold one name, a catalogue entry ("Last, First"), or
+    several people set off by commas, semicolons, "&" or "and".
+    """
+    field = _ROLE_TAG.sub("", field.replace(chr(0xAD), ""))
+    people: list[str] = []
+    for part in re.split(r";|\||&|\band\b", field):
+        part = part.strip(" ,")
+        if not part:
+            continue
+        pieces = [x.strip() for x in part.split(",") if x.strip()]
+        several = len(pieces) >= 2 and all(len(x.split()) >= 2 for x in pieces)
+        if several and pieces[0].split()[0].lower() in _PARTICLES:
+            several = False  # "de la Cruz, Maria Elena" is one person
+        people.extend(pieces if several else [part])
+    out: list[str] = []
+    for person in people:
+        name = tidy_author(person)
+        if name and name not in out:
+            out.append(name)
+    return out
+
+
+def cip_people(front_text: str) -> list[str]:
+    """Authors and editors from the cataloguing data on a copyright page.
+
+    "Names: Lovelace, Ada, 1815-1852, author. | Ledger, River, editor."
+    """
+    m = _CIP_NAMES.search(front_text)
+    if not m:
+        return []
+    entries = [e.strip() for e in " ".join(m.group(1).split()).split("|") if e.strip()]
+    wanted = [e for e in entries if not _NOT_AN_AUTHOR.search(e)] or entries
+    out: list[str] = []
+    for entry in wanted:
+        name = tidy_author(entry)
+        if name and name not in out:
+            out.append(name)
+    return out
+
+
+def tidy_title(title: str) -> str:
+    """A title in the form a book prints it.
+
+    A catalogue record writes "Farming the home place : a community in
+    California". The space before the colon goes, and the words are given
+    their capitals: "Farming the Home Place: A Community in California". A
+    title that already has its capitals is left as it is.
+    """
+    text = re.sub(r"\s+:\s*", ": ", " ".join(title.split())).strip(" /")
+    words = text.split(" ")
+
+    def core(word: str) -> str:
+        return word.strip("“”\"'‘’()[],;:.!?")
+
+    major = [w for w in words if len(core(w)) >= 4 and core(w).lower() not in _SMALL_WORDS]
+    if not any(w.islower() for w in major):
+        return text
+    out: list[str] = []
+    opens = True
+    for word in words:
+        if word.islower() and (opens or core(word).lower() not in _SMALL_WORDS):
+            at = next(i for i, ch in enumerate(word) if ch.isalpha())
+            word = word[:at] + word[at].upper() + word[at + 1 :]
+        out.append(word)
+        opens = word.endswith((":", "?", "!"))
+    return " ".join(out)
+
+
+def _safe_name(text: str) -> str:
+    """Text fit to be a file name on Windows, on a Kobo and anywhere else."""
+    text = unicodedata.normalize("NFC", _UNSAFE_IN_NAMES.sub(" ", text))
+    text = " ".join(text.split()).strip(" .")
+    if len(text) > MAX_NAME:
+        text = text[:MAX_NAME].rsplit(" ", 1)[0].strip(" .,-")
+    return text
+
+
+def epub_filename(cfg: BookConfig) -> str:
+    """The EPUB's file name: "Author - Title.epub".
+
+    The title is the main title, without its subtitle. Two authors are both
+    named; of three or more, the first stands for all.
+    """
+    title = cfg.title.split(":")[0].strip() or cfg.title
+    authors = [a for a in cfg.authors if a.strip()]
+    if len(authors) > 2:
+        who = f"{authors[0]} et al."
+    else:
+        who = " and ".join(authors)
+    name = _safe_name(f"{who} - {title}" if who else title)
+    return f"{name or 'book'}.epub"
 
 
 def find_override(books_dir: Path, sha256: str | list[str], name: str = "") -> tuple[dict, str]:
@@ -130,7 +262,7 @@ def _from_filename(name: str) -> dict[str, str]:
         parts = [p.strip() for p in stem.split(" -- ")]
         out["title"] = parts[0].replace(" _ ", ": ").replace("_ ", ": ")
         if len(parts) > 1:
-            out["author"] = tidy_author(parts[1])
+            out["author"] = "; ".join(split_people(parts[1]))
         for p in parts[2:]:
             m = re.search(r"isbn13\s+(\d{13})", p)
             if m:
@@ -142,7 +274,7 @@ def _from_filename(name: str) -> dict[str, str]:
                 out["date"] = my.group(1)
     elif " - " in stem:  # "Author - Title (Year, Publisher) - source"
         parts = [p.strip() for p in stem.split(" - ")]
-        out["author"] = parts[0]
+        out["author"] = "; ".join(split_people(parts[0]))
         title = parts[1] if len(parts) > 1 else ""
         m = re.search(r"\((\d{4}),\s*([^)]+)\)\s*$", title)
         if m:
@@ -151,7 +283,7 @@ def _from_filename(name: str) -> dict[str, str]:
         out["title"] = title.replace("_ ", ": ")
     elif braced := _BRACED_NAME.match(stem):  # "Title{Author}(Year, Publisher){id} source"
         out["title"] = re.sub(r"\s*_\s*", ": ", braced.group(1).strip())
-        out["author"] = braced.group(2).strip()
+        out["author"] = "; ".join(split_people(braced.group(2)))
         out["date"], out["publisher"] = braced.group(3), braced.group(4).strip()
     else:
         out["title"] = re.sub(r"[_]+", " ", stem)
@@ -216,11 +348,15 @@ def build_config(
     take("title", (meta.get("title") or "").strip(), "pdf-metadata")
     author = (meta.get("author") or "").strip()
     if author and not cfg.authors:
-        cfg.authors = [tidy_author(a) for a in re.split(r";| and |&", author) if tidy_author(a)]
+        cfg.authors = split_people(author)
         cfg.source["authors"] = "pdf-metadata"
 
     # 3. copyright page
     if front_text:
+        if not cfg.authors:
+            people = cip_people(front_text)
+            if people:
+                cfg.authors, cfg.source["authors"] = people, "copyright-page"
         m = _ISBN.search(front_text)
         if m:
             take("isbn", re.sub(r"[- ]", "", m.group(1)), "copyright-page")
@@ -235,7 +371,7 @@ def build_config(
     guess = {"title": re.sub(r"[_]+", " ", name).strip()} if is_folder else _from_filename(name)
     take("title", guess.get("title", ""), "file-name")
     if not cfg.authors and guess.get("author"):
-        cfg.authors = [guess["author"]]
+        cfg.authors = guess["author"].split("; ")
         cfg.source["authors"] = "file-name"
     take("publisher", guess.get("publisher", ""), "file-name")
     take("date", guess.get("date", ""), "file-name")
@@ -243,6 +379,8 @@ def build_config(
 
     if not cfg.title:
         cfg.title, cfg.source["title"] = Path(name).stem, "file-name"
+    if cfg.source.get("title") != "override" and cfg.language.lower().startswith("en"):
+        cfg.title = tidy_title(cfg.title)  # a title typed into an override is left alone
     # split "Title: Subtitle" for a tidy slug; the full title is kept for display
     if not cfg.slug:
         surname = cfg.authors[0].split()[-1] if cfg.authors else ""

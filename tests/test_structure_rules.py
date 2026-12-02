@@ -84,7 +84,11 @@ def test_looks_like_names(text, names):
     ("raw", "tidy"),
     [
         ("Harbor, Ada Lee, 1971-", "Ada Lee Harbor"),
-        ("Ledger, River J", "River J Ledger"),
+        ("Ledger, River J", "River J. Ledger"),  # the initial gets its full stop back
+        ("Ledger, River, editor.", "River Ledger"),
+        ("Harbor, Ada Lee, 1971– author.", "Ada Lee Harbor"),
+        ("Ada J_ Lovelace (editor)", "Ada J. Lovelace"),
+        ("Lovelace, Ed", "Ed Lovelace"),  # a first name, not "ed." for editor
         ("Lovelace, Ada, 1815-1852", "Ada Lovelace"),
         ("Ada Lovelace", "Ada Lovelace"),
     ],

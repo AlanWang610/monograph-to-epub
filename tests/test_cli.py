@@ -50,7 +50,9 @@ def test_batch_converts_pdfs_and_folders_of_parts(tmp_path, fake_marker):
     assert result.exit_code == 0, result.output
     assert "2 of 2 books passed" in result.output
     out = tmp_path / "work" / "out"
-    assert len(list(out.glob("*/book.epub"))) == 2
+    # one EPUB per book, each named after its book
+    assert len(list(out.glob("*/*.epub"))) == 2
+    assert not list(out.glob("*/book.epub"))
 
 
 def test_convert_reports_a_scan_that_is_out_of_scope(tmp_path):

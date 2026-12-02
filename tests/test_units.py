@@ -300,3 +300,83 @@ def test_neighbouring_italic_runs_in_a_heading_are_one_emphasis():
     md = Emitter(True).runs_md(runs)
     # one emphasis that closes after the escaped asterisk, not two side by side
     assert md == "*A Title in Italics" + chr(92) + "** and after"
+
+
+# ---- the EPUB's file name -----------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("field", "people"),
+    [
+        ("Lovelace, Ada", ["Ada Lovelace"]),
+        ("Ada Lovelace, River J_ Ledger", ["Ada Lovelace", "River J. Ledger"]),
+        ("Ada Lovelace (editor), River Ledger (editor)", ["Ada Lovelace", "River Ledger"]),
+        (
+            "Ada Lovelace, River Ledger, and Winter Harbor",
+            ["Ada Lovelace", "River Ledger", "Winter Harbor"],
+        ),
+        ("Lovelace, Ada; Ledger, River", ["Ada Lovelace", "River Ledger"]),
+        ("de la Harbor, Ada Lee", ["Ada Lee de la Harbor"]),
+        ("Harbor, Ada Lee, 1971-", ["Ada Lee Harbor"]),
+    ],
+)
+def test_people_named_in_an_author_field(field, people):
+    from m2e.bookmeta import split_people
+
+    assert split_people(field) == people
+
+
+def test_authors_from_the_cataloguing_data_on_a_copyright_page():
+    from m2e.bookmeta import cip_people
+
+    page = (
+        "Library of Congress Cataloging-in-Publication Data\n"
+        "Names: Lovelace, Ada, editor. | Ledger, River J., 1960–  editor. |\n"
+        "Harbor, Winter, translator.\n"
+        "Title: A volume of essays / edited by Ada Lovelace.\n"
+    )
+    assert cip_people(page) == ["Ada Lovelace", "River J. Ledger"]
+    assert cip_people("No cataloguing data on this page.") == []
+
+
+@pytest.mark.parametrize(
+    ("raw", "tidy"),
+    [
+        (
+            "Farming the harbor : a village community in winter, 1919-1982",
+            "Farming the Harbor: A Village Community in Winter, 1919-1982",
+        ),
+        ("Harbor notes and other writings", "Harbor Notes and Other Writings"),
+        # already in title case, or carrying capitals of its own: left alone
+        ("The Harbor Ledgers: A History", "The Harbor Ledgers: A History"),
+        ("The Making of a Village", "The Making of a Village"),
+    ],
+)
+def test_catalogue_titles_get_their_capitals(raw, tidy):
+    from m2e.bookmeta import tidy_title
+
+    assert tidy_title(raw) == tidy
+
+
+def test_epub_file_name_is_author_dash_title():
+    from m2e.bookmeta import BookConfig, epub_filename
+
+    def name(title: str, *authors: str) -> str:
+        return epub_filename(BookConfig(title=title, authors=list(authors)))
+
+    assert name("The Harbor Ledgers: A History", "Ada Lovelace") == (
+        "Ada Lovelace - The Harbor Ledgers.epub"
+    )
+    assert name("Essays", "Ada Lovelace", "River Ledger") == (
+        "Ada Lovelace and River Ledger - Essays.epub"
+    )
+    assert name("Essays", "Ada Lovelace", "River Ledger", "Winter Harbor") == (
+        "Ada Lovelace et al. - Essays.epub"
+    )
+    assert name("Essays") == "Essays.epub"
+    # nothing a file system refuses, and no trailing full stop
+    assert name('Who Kept the "Ledger"? / Notes.', "Ada Lovelace") == (
+        "Ada Lovelace - Who Kept the Ledger Notes.epub"
+    )
+    long = name("Harbor " * 60, "Ada Lovelace")
+    assert len(long) <= 155 and long.endswith("Harbor.epub")

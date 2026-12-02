@@ -134,3 +134,35 @@ def test_missing_note_fails_loudly(fake_marker, tmp_path, have_java):
     failed = [c.name for c in result.report.hard_failures]
     assert "Marker set equals note set in each chapter" in failed
     assert result.report_md.exists()
+
+
+def test_epub_is_named_after_its_author_and_title(endnote_pdf, tmp_path, fake_marker, have_java):
+    from m2e.probe import sha256_file
+
+    pdf, tree = endnote_pdf
+    fake_marker(tree)
+    books = tmp_path / "books"
+    books.mkdir()
+    override = books / "synthetic.yaml"
+    override.write_text(
+        f"sha256: {sha256_file(pdf)[:12]}\n"
+        "title: A Synthetic Monograph\n"
+        "subtitle: Written for the Tests\n"
+        "authors: [Ada Lovelace, River Ledger]\n",
+        encoding="utf-8",
+    )
+    opts = Options(work=tmp_path / "work", books_dir=books, epubcheck=have_java)
+    first = convert(pdf, opts, log=lambda *_: None)
+    assert first.epub.name == "Ada Lovelace and River Ledger - A Synthetic Monograph.epub"
+    assert first.epub.exists()
+
+    # the name follows the metadata, and the file under the old name goes
+    override.write_text(
+        f"sha256: {sha256_file(pdf)[:12]}\nslug: {first.report.slug}\n"
+        "title: A Synthetic Monograph\nauthors: [Ada Lovelace]\n",
+        encoding="utf-8",
+    )
+    second = convert(pdf, opts, log=lambda *_: None)
+    assert second.epub.name == "Ada Lovelace - A Synthetic Monograph.epub"
+    assert second.epub.parent == first.epub.parent
+    assert [p.name for p in second.epub.parent.glob("*.epub")] == [second.epub.name]

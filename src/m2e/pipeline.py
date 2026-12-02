@@ -5,6 +5,7 @@ A book is a PDF or a folder of PDF parts, born-digital or scanned.
 
 from __future__ import annotations
 
+import json
 import shutil
 import time
 from collections import Counter
@@ -15,7 +16,7 @@ from pathlib import Path
 import pymupdf
 
 from m2e import model as M
-from m2e.bookmeta import BookConfig, build_config, meta_yaml
+from m2e.bookmeta import BookConfig, build_config, epub_filename, meta_yaml
 from m2e.marker_run import (
     MARKER_VERSION,
     merge_marker_pages,
@@ -411,22 +412,39 @@ def convert(path: Path, opts: Options, log=print) -> Result:
         for s in st.sections
     ]
 
+    report_md = out_dir / "book.report.md"
+    report_json = out_dir / "book.report.json"
+    # An EPUB left by an earlier run goes first: it may carry another name,
+    # and a book that the current run rejects must not keep one at all.
+    for stale in _earlier_epubs(out_dir, report_json):
+        stale.unlink()
     final: Path | None = None
     if report.passed or opts.force:
-        final = out_dir / "book.epub"
+        final = out_dir / epub_filename(cfg)
         shutil.copyfile(built, final)
         report.epub = str(final)
         report.forced = opts.force and not report.passed
-    else:
-        stale = out_dir / "book.epub"
-        if stale.exists():
-            stale.unlink()  # never leave an EPUB that the current run rejected
-    report_md = out_dir / "book.report.md"
-    report_json = out_dir / "book.report.json"
     report_md.write_text(report.to_markdown(), encoding="utf-8")
     report_json.write_text(report.to_json(), encoding="utf-8")
     doc.close()
     return Result(report, final, report_md, report_json, time.time() - started)
+
+
+def _earlier_epubs(out_dir: Path, report_json: Path) -> list[Path]:
+    """EPUBs this book's earlier runs wrote into its output folder.
+
+    Only files known to be this book's are named: the one its last report
+    records, and ``book.epub``, the name every book once had. The folder may
+    be one the user chose and shares with other books.
+    """
+    found = {out_dir / "book.epub"}
+    try:
+        earlier = json.loads(report_json.read_text(encoding="utf-8")).get("epub") or ""
+    except (OSError, ValueError):
+        earlier = ""
+    if earlier:
+        found.add(out_dir / Path(earlier).name)
+    return sorted(p for p in found if p.suffix == ".epub" and p.is_file())
 
 
 def _validate(
